@@ -13,5 +13,8 @@ class App : Application() {
         super.onCreate()
         Diag.start(DiagFile(filesDir))
         FloatingOrb.sync(this)
+        // Ads and billing (Play build) and statistics: failures here never stop anything else.
+        runCatching { app.shilex.android.store.Store.start(this) }
+        runCatching { app.shilex.android.data.UsageStats.applyConsent(this) }
     }
 }

@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.shilex.android.wake.VoiceProfile
 import app.shilex.android.wake.VoiceSetup
+import app.shilex.android.wake.WakePhrase
 import app.shilex.android.wake.WakeWordModel
 import kotlinx.coroutines.launch
 
@@ -33,13 +34,13 @@ fun VoiceSetupDialog(
 ) {
     val scope = rememberCoroutineScope()
     val samples = remember { mutableStateListOf<FloatArray>() }
-    var status by remember { mutableStateOf("Tap Record, wait for \"Say it now\", then say \"${WakeWordModel.PHRASE}\" normally.") }
+    var status by remember { mutableStateOf("Tap Record, wait for \"Say it now\", then say \"${WakePhrase.PHRASE}\" normally.") }
     var busy by remember { mutableStateOf(false) }
     val done = samples.size >= VoiceProfile.SAMPLES
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("Teach ${WakeWordModel.PHRASE} your voice") },
+        title = { Text("Teach ${WakePhrase.PHRASE} your voice") },
         text = {
             Column {
                 Text("Sample ${minOf(samples.size + 1, VoiceProfile.SAMPLES)} of ${VoiceProfile.SAMPLES}", color = Accent)
@@ -62,7 +63,7 @@ fun VoiceSetupDialog(
                     busy = true
                     status = "Get ready…"
                     scope.launch {
-                        val sample = record { status = "Say \"${WakeWordModel.PHRASE}\" now" }
+                        val sample = record { status = "Say \"${WakePhrase.PHRASE}\" now" }
                         busy = false
                         status = when (sample) {
                             is VoiceSetup.Sample.Ok -> {

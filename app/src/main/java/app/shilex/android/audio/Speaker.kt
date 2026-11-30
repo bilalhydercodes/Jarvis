@@ -107,6 +107,7 @@ class Speaker {
             .setBufferSizeInBytes(minBuffer * 4)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        created.setVolume(VoiceVolume.LEVEL)
         created.play()
         clearRing()
         track = created

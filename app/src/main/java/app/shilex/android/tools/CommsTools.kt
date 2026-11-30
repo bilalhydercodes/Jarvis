@@ -1,8 +1,12 @@
 package app.shilex.android.tools
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import app.shilex.android.Diag
+import app.shilex.android.control.LockedUse
+import app.shilex.android.data.Settings
 import app.shilex.android.notify.Replies
 import android.telephony.PhoneNumberUtils
 import android.telephony.TelephonyManager
@@ -27,8 +31,10 @@ object CommsTools {
 
         override fun declaration() = Schema.function(
             name,
-            "Opens the phone dialer with a contact's number filled in; the user taps Call.",
+            "Opens the phone dialer with a contact's number filled in; the user taps Call. " +
+                "On a locked phone the call starts directly, but only with confirmed=true after the user said yes.",
             *who,
+            Schema.boolean("confirmed", "Locked phone only: true once the user clearly said yes to \"Call <name>?\"."),
         )
 
         override suspend fun run(args: JSONObject, host: ToolHost): JSONObject {
@@ -36,9 +42,41 @@ object CommsTools {
                 is Recipients.Result.Found -> r
                 is Recipients.Result.Answer -> return r.json
             }
+            if (LockedUse.locked(host.context)) return lockedCall(to, args.optBoolean("confirmed"), host)
             val intent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", to.number, null))
             return host.openApp(intent, "Phone", "The dialer will open with ${to.name} after you speak; the user taps Call.")
         }
+    }
+
+    @Volatile private var askedToCall: Pair<String, Long>? = null
+    private const val CONFIRM_MS = 60_000L
+
+    /**
+     * A locked phone can't show the dialer, and the user may not be able to unlock it: the call
+     * starts directly, but only after a spoken yes to "Call <name>?" (the wake phrase proves
+     * nothing about who is asking, so the confirmation is always asked, never assumed).
+     */
+    private fun lockedCall(to: Recipients.Result.Found, confirmed: Boolean, host: ToolHost): JSONObject {
+        if (!Settings(host.context).lockScreenUse) return Results.failed("locked", LockedUse.TOOL_REFUSAL)
+        val now = android.os.SystemClock.elapsedRealtime()
+        // The phone, not the model, makes sure "Call <name>?" was asked for this number just before.
+        val asked = askedToCall?.let { (number, at) -> number == to.number && now - at < CONFIRM_MS } == true
+        if (!confirmed || !asked) {
+            askedToCall = to.number to now
+            return Results.failed(
+                "confirm_first",
+                "Ask exactly \"Call ${to.name}?\" and wait. Call call_contact again with confirmed=true only if the user clearly says yes.",
+            )
+        }
+        if (!host.hasPermission(Manifest.permission.CALL_PHONE)) {
+            return Results.failed("needs_permission", "Calls from the lock screen aren't allowed yet. Say a caregiver can allow them in Settings → Lock screen.")
+        }
+        askedToCall = null
+        val started = runCatching {
+            host.context.startActivity(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", to.number, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
+        Diag.i("tool: call from the lock screen ${if (started) "started" else "failed"}")
+        return if (started) Results.done("Calling ${to.name}.") else Results.failed("error", "The call didn't start. Say so plainly.")
     }
 
     private object WhatsAppSend : PhoneTool {

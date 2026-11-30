@@ -20,13 +20,16 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /** What a local command did: a short reply, or "let Gemini handle it" ([handOff]). */
-data class LocalResult(val reply: String, val handOff: Boolean = false)
+/** [followUp]: listen again at once (no wake word), e.g. for the next number. */
+data class LocalResult(val reply: String, val handOff: Boolean = false, val followUp: Boolean = false)
 
 /** Carries out [LocalCommand]s on the phone. No network, no Gemini. */
 class LocalActions(private val context: Context) {
     private val audio = context.getSystemService(AudioManager::class.java)
 
-    fun run(command: LocalCommand): LocalResult = when (command) {
+    private val nav = NavActions(context)
+
+    fun run(command: LocalCommand, heardFrom: Long = android.os.SystemClock.elapsedRealtime()): LocalResult = when (command) {
         is LocalCommand.SetVolume -> setVolume(command.percent)
         is LocalCommand.StepVolume -> {
             val direction = if (command.up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
@@ -46,7 +49,16 @@ class LocalActions(private val context: Context) {
         )
         is LocalCommand.Alarm -> alarm(command)
         is LocalCommand.OpenApp -> openApp(command.name)
-        LocalCommand.Stop -> LocalResult("Okay.")
+        LocalCommand.Stop -> {
+            // "Cancel": also answers a waiting Allow card with Cancel and takes the numbers down.
+            ControlService.instance?.overlay?.cancelPending()
+            ControlService.instance?.numbers?.hide()
+            LocalResult("Okay.")
+        }
+        LocalCommand.Back, LocalCommand.Home, is LocalCommand.Scroll, LocalCommand.ShowNumbers, LocalCommand.ShowGrid,
+        LocalCommand.HideNumbers, is LocalCommand.TapNumber, is LocalCommand.PlayVideo, LocalCommand.HandsFreeOff, LocalCommand.SkipAd,
+        is LocalCommand.TapLabel, LocalCommand.Help, LocalCommand.StopListening, LocalCommand.TurnOff,
+        -> nav.run(command, heardFrom)
     }
 
     private fun setVolume(percent: Int): LocalResult {
@@ -117,11 +129,26 @@ class LocalActions(private val context: Context) {
         return if (start(intent.putExtra(AlarmClock.EXTRA_SKIP_UI, true))) LocalResult(done) else LocalResult("The Clock app didn't accept it.")
     }
 
-    private fun openApp(name: String): LocalResult {
+    /**
+     * The first recogniser guess that is a phone command, passing over "open X" when no app is
+     * called X ("tab start" heard for "tap star": the next guess wins).
+     */
+    fun pick(alternatives: List<String>): LocalCommand? {
+        val found = alternatives.mapNotNull { LocalRouter.match(it) }
+        val real = found.firstOrNull { it !is LocalCommand.OpenApp || apps(it.name).isNotEmpty() }
+        // With numbers on screen the user is navigating: an "open" of no real app is a mishearing.
+        return real ?: found.firstOrNull()?.takeUnless { it is LocalCommand.OpenApp && ControlService.instance?.numbers?.showing == true }
+    }
+
+    private fun apps(name: String): List<InstalledApp> {
         val pm = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(launcher, 0).map { InstalledApp(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
-        val matches = AppMatch.find(name, apps)
+        return AppMatch.find(name, pm.queryIntentActivities(launcher, 0).map { InstalledApp(it.loadLabel(pm).toString(), it.activityInfo.packageName) })
+    }
+
+    private fun openApp(name: String): LocalResult {
+        val pm = context.packageManager
+        val matches = apps(name)
         // Several matches need a question, and opening from the background needs phone control.
         if (matches.size != 1 || !canOpenApps()) {
             return if (matches.isEmpty()) LocalResult("I couldn't find an app called $name.") else LocalResult("", handOff = true)

@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Handler
@@ -12,125 +13,175 @@ import android.os.Looper
 import android.os.SystemClock
 import app.shilex.android.Diag
 import app.shilex.android.audio.othersPlaying
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** What the wake listener is doing, for the notification and the Home screen. */
+enum class WakeState { Off, Starting, Listening, MicBusy }
 
 /**
- * Listens for the wake phrase on the phone itself. The audio only goes through the local
- * model; nothing is recorded, stored or sent. Runs inside VoiceService between sessions.
+ * Listens for the wake phrase on the phone itself. The audio only goes through a local
+ * [WakeEngine]; nothing is recorded, stored or sent. Runs inside VoiceService between requests.
+ *
+ * Microphone trouble never turns into a restart loop: a mic that won't open, or that Android
+ * silences for another app, is retried after a growing pause and reported as [WakeState.MicBusy].
  */
 class WakeListener(private val context: Context, private val onWake: () -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var running = false
-    @Volatile private var profile: VoiceProfile? = null
     private var thread: Thread? = null
-    private var model: WakeWordModel? = null
+    @Volatile private var engine: WakeEngine? = null
     private val audio = context.getSystemService(AudioManager::class.java)
+    private var lastWake = 0L
 
-    /** Callers check RECORD_AUDIO first. Returns false if the model or mic isn't available. */
+    private val _state = MutableStateFlow(WakeState.Off)
+    val state: StateFlow<WakeState> = _state.asStateFlow()
+
+    /** Callers check RECORD_AUDIO first. False if this build has no wake engine. */
     fun start(): Boolean {
         if (running) {
-            profile = VoiceProfile.load(context) // a new or forgotten voice applies at once
+            engine?.reload() // a new or forgotten voice applies at once
             return true
         }
-        val detector = model ?: runCatching { WakeWordModel(context) }
-            .onFailure { Diag.w("wake: model failed to load (${it.javaClass.simpleName})") }
-            .getOrNull()?.also { model = it } ?: return false
-        // A just-stopped listener may still be finishing a chunk with the same model.
+        if (!WakeEngine.available(context)) return false
+        // A just-stopped listener may still be finishing a chunk with the same engine.
         thread?.join(JOIN_MS)
-        val first = openMic(echoCancel = musicPlaying()) ?: return false
-        detector.reset()
-        profile = VoiceProfile.load(context)
         running = true
-        thread = Thread({ listen(detector, first) }, "wake").apply { start() }
-        Diag.i("wake: listening for \"${WakeWordModel.PHRASE}\"")
+        _state.value = WakeState.Starting
+        thread = Thread(::run, "wake").apply { start() }
         return true
     }
 
+    fun stop() {
+        if (!running) return
+        running = false
+        _state.value = WakeState.Off
+        Diag.i("wake: paused")
+    }
+
+    private fun run() {
+        val detector = engine ?: WakeEngine.create(context)?.also { engine = it }
+        if (detector == null) {
+            running = false
+            _state.value = WakeState.Off
+            Diag.w("wake: no engine could load")
+            return
+        }
+        Diag.i("wake: listening for \"${WakePhrase.PHRASE}\" (${detector.name})")
+        var failures = 0
+        while (running) {
+            val mic = openMic(echoCancel = musicPlaying())
+            if (mic == null) {
+                failures++
+                _state.value = WakeState.MicBusy
+                if (!pause(backoffMs(failures))) break
+                continue
+            }
+            _state.value = WakeState.Listening
+            val outcome = listen(detector, mic)
+            mic.close()
+            if (outcome == Outcome.Silenced) {
+                failures++
+                _state.value = WakeState.MicBusy
+                Diag.w("wake: mic silenced by another app, retry in ${backoffMs(failures) / 1000} s")
+                if (!pause(backoffMs(failures))) break
+            } else {
+                failures = 0
+            }
+        }
+        if (_state.value != WakeState.Off && !running) _state.value = WakeState.Off
+    }
+
+    private enum class Outcome { Stopped, MusicChanged, Silenced }
+
     /**
      * Music from the phone's own speaker drowns the phrase. While something plays, the mic
-     * switches to the echo-cancelled voice-call source, which on many phones subtracts what
-     * the speaker plays; when the music stops it goes back to the plain one.
+     * switches to the echo-cancelled voice-call source, which on many phones subtracts what the
+     * speaker plays; when the music stops it goes back to the plain one.
      *
-     * In a quiet room the model rests (it costs far more than the mic). The last 2.5 s of
-     * audio is kept, and when a sound starts the model catches up on it before going on, so
-     * it hears the same thing it would have heard running all along.
+     * In a quiet room the engine rests (it costs far more than the mic). The last 2.5 s of audio
+     * is kept, and when a sound starts the engine catches up on it first.
      */
-    private fun listen(detector: WakeWordModel, first: Mic) {
-        var mic: Mic? = first
-        val recent = Array(PREROLL_CHUNKS) { ShortArray(WakeWordModel.CHUNK) }
+    private fun listen(detector: WakeEngine, mic: Mic): Outcome {
+        val recent = Array(PREROLL_CHUNKS) { ShortArray(CHUNK) }
         var next = 0
         val gate = SpeechGate()
-        val stats = GateStats()
+        var awake = false
+        var chunks = 0
+        var zeros = 0
+        var opened = 0
+        var peak = 0.0
+        var busyNs = 0L
+        var slowest = 0L
+        detector.reset()
         while (running) {
-            val current = mic ?: openMic(echoCancel = musicPlaying()) ?: break
-            mic = null
-            detector.reset()
-            var awake = false
-            var chunks = 0
-            while (running) {
-                if (++chunks % MUSIC_CHECK_CHUNKS == 0 && musicPlaying() != current.echoCancel) break
-                val chunk = recent[next]
-                if (!current.read(chunk)) continue
-                next = (next + 1) % PREROLL_CHUNKS
-                // Music keeps the model on: its loudness would hide a voice from the gate.
-                val open = gate.open(chunk) || current.echoCancel
-                stats.add(open, gate.background)
-                if (!open) {
-                    awake = false
-                    continue
-                }
-                if (!awake) {
-                    awake = true
-                    detector.reset()
-                    for (i in 0 until PREROLL_CHUNKS - 1) check(detector, recent[(next + i) % PREROLL_CHUNKS], current.echoCancel)
-                }
-                check(detector, chunk, current.echoCancel)
+            if (chunks > 0 && chunks % STATS_CHUNKS == 0) {
+                // Numbers only: how often the engine ran and how loud the room was, once a minute.
+                // Engine time per 80 ms chunk: above 80 ms the phone falls behind the microphone.
+                val avgMs = if (opened > 0) busyNs / opened / 1_000_000 else 0
+                Diag.i("wake: alive, engine ran ${opened * 100 / STATS_CHUNKS}% of the last minute, ${avgMs} ms a chunk (slowest ${slowest / 1_000_000}), peak level ${peak.toInt()}, echo=${mic.echoCancel}")
+                opened = 0
+                peak = 0.0
+                busyNs = 0
+                slowest = 0
             }
-            current.close()
+            if (++chunks % MUSIC_CHECK_CHUNKS == 0) {
+                if (musicPlaying() != mic.echoCancel) return Outcome.MusicChanged
+                if (mic.silenced()) return Outcome.Silenced
+            }
+            val chunk = recent[next]
+            if (!mic.read(chunk)) return Outcome.Silenced
+            // A silenced mic delivers exact zeros; a real room never does for long.
+            zeros = if (chunk.all { it == 0.toShort() }) zeros + 1 else 0
+            if (zeros >= ZERO_CHUNKS) return Outcome.Silenced
+            next = (next + 1) % PREROLL_CHUNKS
+            peak = maxOf(peak, SpeechGate.rms(chunk))
+            // Music keeps the engine on: its loudness would hide a voice from the gate.
+            if (!(gate.open(chunk) || mic.echoCancel || !detector.gated)) {
+                // The sound just ended: the recogniser decides now, not at the next sound.
+                if (awake && detector.flush(mic.echoCancel)) return wake(detector)
+                awake = false
+                continue
+            }
+            opened++
+            if (!awake) {
+                awake = true
+                detector.reset()
+                for (i in 0 until PREROLL_CHUNKS - 1) {
+                    if (detector.heard(recent[(next + i) % PREROLL_CHUNKS], mic.echoCancel)) return wake(detector)
+                }
+            }
+            val began = System.nanoTime()
+            if (detector.heard(chunk, mic.echoCancel)) return wake(detector)
+            val took = System.nanoTime() - began
+            busyNs += took
+            slowest = maxOf(slowest, took)
         }
+        return Outcome.Stopped
     }
 
-    private var lastWake = 0L
-    private var lastNearMiss = 0L
-
-    private fun check(detector: WakeWordModel, chunk: ShortArray, music: Boolean) {
-        val score = runCatching { detector.score(chunk) }.getOrDefault(0f)
+    /** Hands over to the command listener; VoiceService stops this listener meanwhile. */
+    private fun wake(detector: WakeEngine): Outcome {
+        detector.reset()
+        // JARVIS's own voice saying "Hey Jarvis" ("Say Hey Jarvis when you need me") is not the user.
+        if (app.shilex.android.local.SelfVoice.recent()) {
+            Diag.i("wake: ignored, JARVIS was speaking")
+            return Outcome.MusicChanged // keep listening (reopens the mic as after a media change)
+        }
         val now = SystemClock.elapsedRealtime()
-        // The user's own samples rescue a weak model score when the phrase matches them.
-        val voice = profile?.takeIf { score >= VOICE_GATE }?.let { it to it.similarity(detector.window()) }
-        val matched = voice != null && voice.second >= voice.first.threshold
-        val note = if (music) ", music" else ""
-        if ((score >= THRESHOLD || matched) && now - lastWake > COOLDOWN_MS) {
+        if (now - lastWake > COOLDOWN_MS) {
             lastWake = now
-            Diag.i("wake: heard (score %.2f, voice %s%s)".format(score, voice?.second?.let { "%.3f".format(it) } ?: "-", note))
             main.post(onWake)
-        } else if (score >= VOICE_GATE && now - lastNearMiss > 1_000 && now - lastWake > COOLDOWN_MS) {
-            // Numbers only, to tune the thresholds for real voices.
-            lastNearMiss = now
-            Diag.i(
-                "wake: near miss (score %.2f, voice %s of %s%s)".format(
-                    score,
-                    voice?.second?.let { "%.3f".format(it) } ?: "-",
-                    voice?.first?.threshold?.let { "%.3f".format(it) } ?: "-",
-                    note,
-                ),
-            )
         }
+        return Outcome.Stopped
     }
 
-    /** How often the model ran, logged every 10 minutes (to check the battery saving). */
-    private class GateStats {
-        private var total = 0
-        private var open = 0
-
-        fun add(isOpen: Boolean, background: Int) {
-            total++
-            if (isOpen) open++
-            if (total == STATS_CHUNKS) {
-                Diag.i("wake: model ran ${open * 100 / total}% of the last 10 min (background level $background)")
-                total = 0
-                open = 0
-            }
-        }
+    /** Sleeps in small steps so stop() is quick; false if stopped meanwhile. */
+    private fun pause(ms: Long): Boolean {
+        val end = SystemClock.elapsedRealtime() + ms
+        while (running && SystemClock.elapsedRealtime() < end) Thread.sleep(100)
+        return running
     }
 
     private fun musicPlaying(): Boolean = othersPlaying(audio)
@@ -139,14 +190,15 @@ class WakeListener(private val context: Context, private val onWake: () -> Unit)
     private fun openMic(echoCancel: Boolean): Mic? {
         val rate = 16_000
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val record = AudioRecord(
-            if (echoCancel) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            rate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            // Room for the catch-up after a quiet spell.
-            maxOf(minBuffer, WakeWordModel.CHUNK * 2 * 16),
-        )
+        val record = runCatching {
+            AudioRecord(
+                if (echoCancel && USE_CALL_SOURCE) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, CHUNK * 2 * 16), // room for the catch-up after a quiet spell
+            )
+        }.getOrNull() ?: return null
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             Diag.w("wake: mic busy")
@@ -158,7 +210,13 @@ class WakeListener(private val context: Context, private val onWake: () -> Unit)
             null
         }
         if (echoCancel) Diag.i("wake: music playing, echo canceller=${canceller != null}")
-        record.startRecording()
+        runCatching { record.startRecording() }
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            canceller?.release()
+            record.release()
+            Diag.w("wake: mic would not start")
+            return null
+        }
         return Mic(record, canceller, echoCancel)
     }
 
@@ -173,29 +231,31 @@ class WakeListener(private val context: Context, private val onWake: () -> Unit)
             return true
         }
 
+        /** Android 10+ silences a background recorder when a privileged app takes the mic. */
+        fun silenced(): Boolean = runCatching {
+            val config: AudioRecordingConfiguration? = record.activeRecordingConfiguration
+            config?.isClientSilenced == true
+        }.getOrDefault(false)
+
         fun close() {
-            record.stop()
+            runCatching { record.stop() }
             canceller?.release()
             record.release()
         }
     }
 
-    fun stop() {
-        if (!running) return
-        running = false
-        Diag.i("wake: paused")
-    }
+    companion object {
+        const val CHUNK = WakeWordModel.CHUNK
+        private const val COOLDOWN_MS = 2_000L
+        private const val JOIN_MS = 500L
+        private const val MUSIC_CHECK_CHUNKS = 12 // about once a second
+        private const val PREROLL_CHUNKS = 32 // more than openWakeWord needs to settle after a reset
+        private const val STATS_CHUNKS = 750 // one minute
+        // The voice-call source (echo canceller) heard no far voice under media on the test phone.
+        private const val USE_CALL_SOURCE = false
+        private const val ZERO_CHUNKS = 25 // 2 s of exact silence
 
-    private companion object {
-        // openWakeWord's default is 0.5; real voices on this phone scored 0.52-0.63 when heard.
-        const val THRESHOLD = 0.4f
-        // Below this the model hears nothing like the phrase; the voice check isn't tried.
-        const val VOICE_GATE = 0.1f
-        const val COOLDOWN_MS = 2_000L
-        const val JOIN_MS = 500L
-        const val MUSIC_CHECK_CHUNKS = 12 // about once a second
-        // More than the model needs to settle after a reset (about 26 chunks).
-        const val PREROLL_CHUNKS = 32
-        const val STATS_CHUNKS = 7_500 // 10 minutes
+        /** 2 s, 4 s, 8 s … up to a minute between tries. Pure, so it is unit-tested. */
+        fun backoffMs(failures: Int): Long = (1_000L shl failures.coerceIn(1, 6)).coerceAtMost(60_000L)
     }
 }

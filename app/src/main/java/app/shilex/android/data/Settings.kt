@@ -2,23 +2,26 @@ package app.shilex.android.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.shilex.android.assistant.Languages
 
 /** Plain preferences (no secrets). Defaults match the desktop app. */
 class Settings(context: Context) {
-    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE).also { LiveModels.attach(context) }
 
+    /** The newest live-voice model the key can use ([LiveModels]), unless one was set by hand. */
     var model: String
-        get() = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        get() = prefs.getString("model", null)?.takeIf { it != DEFAULT_MODEL } ?: LiveModels.current()
         set(value) = prefs.edit().putString("model", value).apply()
 
     var voice: String
         get() = prefs.getString("voice", "Puck") ?: "Puck"
         set(value) = prefs.edit().putString("voice", value).apply()
 
-    /** "auto", "english", "hindi" or "hinglish", as on desktop. */
+    /** "auto", "hinglish" or a language code (assistant/Languages), as on desktop. Old values
+     *  "english"/"hindi" read as "en"/"hi"; unknown ones as "auto". */
     var replyLanguage: String
-        get() = prefs.getString("reply_language", "auto") ?: "auto"
-        set(value) = prefs.edit().putString("reply_language", value).apply()
+        get() = Languages.normalize(prefs.getString("reply_language", Languages.AUTO))
+        set(value) = prefs.edit().putString("reply_language", Languages.normalize(value)).apply()
 
     /** Mute the mic while the assistant speaks, unless headphones are in use. */
     var halfDuplex: Boolean
@@ -40,6 +43,19 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("wake_word", false)
         set(value) = prefs.edit().putBoolean("wake_word", value).apply()
 
+    /**
+     * Hands-free mode (opt-in): the wake word stays on in every app, phone navigation by voice
+     * ("show numbers", "go back") runs on the phone, and listening comes back after each command.
+     */
+    var handsFree: Boolean
+        get() = prefs.getBoolean("hands_free", false)
+        set(value) = prefs.edit().putBoolean("hands_free", value).apply()
+
+    /** Usage statistics: null = not asked yet (off), then the user's answer. Never content. */
+    var analyticsConsent: Boolean?
+        get() = if (prefs.contains("analytics_consent")) prefs.getBoolean("analytics_consent", false) else null
+        set(value) = prefs.edit().apply { if (value == null) remove("analytics_consent") else putBoolean("analytics_consent", value) }.apply()
+
     /** After the wake word, simple commands run on the phone (no Gemini) when it can hear them. */
     var localCommands: Boolean
         get() = prefs.getBoolean("local_commands", true)
@@ -54,6 +70,41 @@ class Settings(context: Context) {
         set(value) = prefs.edit().putBoolean("network_speech", value).apply()
 
     /** Learn on the phone how this user uses JARVIS (learn/Habits). */
+    /** Opt-in spoken notification briefings ([app.shilex.android.notify.Briefer]). */
+    var briefingOn: Boolean
+        get() = prefs.getBoolean("briefing_on", false)
+        set(value) = prefs.edit().putBoolean("briefing_on", value).apply()
+
+    /** Apps the briefing may read (package names); empty until the user chooses. */
+    var briefingApps: Set<String>
+        get() = prefs.getStringSet("briefing_apps", emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet("briefing_apps", value).apply()
+
+    /** Apps the briefing reads first. */
+    var briefingPriority: Set<String>
+        get() = prefs.getStringSet("briefing_priority", emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet("briefing_priority", value).apply()
+
+    /** Opt-in "Learn my routines": count the user's own successful commands to offer routines. */
+    var routinesLearning: Boolean
+        get() = prefs.getBoolean("routines_learning", false)
+        set(value) = prefs.edit().putBoolean("routines_learning", value).apply()
+
+    /** Approved routines and taught phrases are used (they stay saved when off). */
+    var routinesOn: Boolean
+        get() = prefs.getBoolean("routines_on", true)
+        set(value) = prefs.edit().putBoolean("routines_on", value).apply()
+
+    /** Seconds JARVIS waits for the next command after "Hey Jarvis" (0 = until told to stop). */
+    var listenSeconds: Int
+        get() = prefs.getInt("listen_seconds", app.shilex.android.local.ListenWindow.DEFAULT_SECONDS)
+        set(value) = prefs.edit().putInt("listen_seconds", value).apply()
+
+    /** "Hey Jarvis" works on a locked phone, for safe requests and confirmed calls ([LockedUse]). */
+    var lockScreenUse: Boolean
+        get() = prefs.getBoolean("lock_screen_use", true)
+        set(value) = prefs.edit().putBoolean("lock_screen_use", value).apply()
+
     var learning: Boolean
         get() = prefs.getBoolean("learning", true)
         set(value) = prefs.edit().putBoolean("learning", value).apply()

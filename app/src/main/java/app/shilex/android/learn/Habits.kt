@@ -42,6 +42,16 @@ class Habits(private val file: File, private val clock: () -> Long = System::cur
         pending = LocalRouter.normalize(text).takeIf { it.isNotEmpty() && it.split(" ").size <= MAX_WORDS }?.let { it to clock() }
     }
 
+    /**
+     * The first request's turn is over, or the user spoke again: a later command answers other
+     * words, so nothing is learned from it. (Seen in tests: "what is the capital of France", then
+     * "torch on" a minute later in the same conversation, was learned as meaning "torch on".)
+     */
+    @Synchronized
+    fun stopExpecting() {
+        pending = null
+    }
+
     /** Gemini's first phone command after [expect]: those words mean this command now. */
     @Synchronized
     fun learn(command: LocalCommand) {
@@ -58,6 +68,10 @@ class Habits(private val file: File, private val clock: () -> Long = System::cur
     @Synchronized
     fun lookup(alternatives: List<String>): LocalCommand? =
         alternatives.firstNotNullOfOrNull { phrases[LocalRouter.normalize(it)]?.let(HabitKeys::command) }
+
+    /** [summary] for Gemini, but nothing on a locked phone: a stranger mustn't learn his habits. */
+    fun summaryUnlessLocked(context: android.content.Context, hour: Int): String =
+        if (app.shilex.android.control.LockedUse.locked(context)) "" else summary(hour)
 
     /** Most used first; commands used fewer than [min] times are left out. */
     @Synchronized
@@ -131,7 +145,8 @@ object HabitKeys {
         LocalCommand.Date -> "date"
         is LocalCommand.Timer -> "timer:${command.seconds}"
         is LocalCommand.OpenApp -> "app:${command.name.lowercase()}"
-        is LocalCommand.Alarm, LocalCommand.Stop -> null // one-off times; nothing to learn
+        // One-off times, and navigation that only makes sense on the screen of the moment.
+        else -> null
     }
 
     fun command(key: String): LocalCommand? {

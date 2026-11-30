@@ -2,6 +2,7 @@ package app.shilex.android.tools
 
 import android.content.Intent
 import app.shilex.android.Branding
+import app.shilex.android.BuildConfig
 import app.shilex.android.control.ControlRules
 import app.shilex.android.control.ControlService
 import app.shilex.android.control.ScreenText
@@ -33,8 +34,12 @@ object AppTools {
 
         override fun declaration() = Schema.function(
             name,
-            "Opens an installed app by name. With phone control on it opens at once and returns " +
-                "the app's screen, so you can carry on with ui_click / ui_type.",
+            if (BuildConfig.AI_SCREEN_CONTROL) {
+                "Opens an installed app by name. With phone control on it opens at once and returns " +
+                    "the app's screen, so you can carry on with ui_click / ui_type."
+            } else {
+                "Opens an installed app by name."
+            },
             Schema.string("name", "App name as the user said it, e.g. WhatsApp, Instagram, Camera.", required = true),
         )
 
@@ -62,6 +67,8 @@ object AppTools {
      * null when phone control is off (the caller opens it after the reply instead).
      */
     suspend fun openAndRead(host: ToolHost, intent: Intent, app: InstalledApp, done: String): JSONObject? {
+        // Play build: the model never reads the screen, so the app just opens after the reply.
+        if (!BuildConfig.AI_SCREEN_CONTROL) return null
         val control = ControlService.instance?.takeIf { !it.overlay.stopped } ?: return null
         val started = host.startNow(intent, app.label, done)
         if (started.optString("status") != "done") return started

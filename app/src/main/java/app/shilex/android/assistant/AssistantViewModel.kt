@@ -14,9 +14,13 @@ import app.shilex.android.task.TaskTracker
 import app.shilex.android.wake.VoiceProfile
 import app.shilex.android.wake.VoiceSetup
 import app.shilex.android.wake.WakeWordModel
+import app.shilex.android.wake.WakeEngine
+import app.shilex.android.data.UsageStats
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.asStateFlow
 
 /** The screen's handle on the voice session, which outlives the screen. */
@@ -31,12 +35,12 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     val localPhase: StateFlow<LocalPhase> = local.phase
 
-    private val _wakeWord = MutableStateFlow(settings.wakeWord)
+    private val _wakeWord = MutableStateFlow(settings.wakeWord || settings.handsFree)
 
     /** The wake-word setting, live (Settings screen or the notification's Turn off). */
     val wakeWord: StateFlow<Boolean> = _wakeWord.asStateFlow()
     // Android holds preference listeners weakly, so keep this one referenced.
-    private val watcher = settings.watch { _wakeWord.value = settings.wakeWord }
+    private val watcher = settings.watch { _wakeWord.value = settings.wakeWord || settings.handsFree }
 
     override fun onCleared() {
         settings.unwatch(watcher)
@@ -69,9 +73,16 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     fun forgetLearned() = habits.forget()
 
+    /** Settings → "Add key": shows the key step again (the app works without a key, phone commands only). */
+    var addingKey by androidx.compose.runtime.mutableStateOf(false)
+
     var onboarded: Boolean
         get() = settings.onboarded
         set(value) { settings.onboarded = value }
+
+    var replyLanguage: String
+        get() = settings.replyLanguage
+        set(value) { settings.replyLanguage = value }
 
     var localCommands: Boolean
         get() = settings.localCommands
@@ -101,7 +112,11 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     fun forgetKey() = session.forgetKey()
 
-    fun start() = session.start()
+    /** The mic button: Gemini with a key; without one, a phone-only command turn. */
+    fun start() {
+        if (!state.value.hasKey && local.start()) return
+        session.start()
+    }
 
     fun stop() = session.stop("Stop button")
 
@@ -111,8 +126,26 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     fun micUnavailable() = session.micUnavailable()
 
-    /** Only debug builds carry the (non-commercial) wake-word model. */
-    val wakeWordAvailable: Boolean = WakeWordModel.available(app)
+    /** Every build has a wake engine (offline Vosk); debug builds may also have openWakeWord. */
+    val wakeWordAvailable: Boolean = WakeEngine.available(app)
+
+    /** Voice samples tune openWakeWord only. */
+    val voiceSamplesAvailable: Boolean = WakeWordModel.available(app)
+
+    var handsFree: Boolean
+        get() = settings.handsFree
+        set(value) {
+            settings.handsFree = value
+            UsageStats.handsFree(getApplication(), value)
+            VoiceService.start(getApplication())
+        }
+
+    var analyticsConsent: Boolean?
+        get() = settings.analyticsConsent
+        set(value) {
+            settings.analyticsConsent = value
+            UsageStats.applyConsent(getApplication())
+        }
 
     val wakeWordOn: Boolean get() = Settings(getApplication()).wakeWord
 

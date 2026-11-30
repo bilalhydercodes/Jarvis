@@ -26,3 +26,17 @@
   this repository or the published APK.
 - No other AI assistant's code is included. The ideas for grid tapping and the untrusted-text
   guard were inspired by reading about other open-source phone agents; the code was written new.
+
+## Added in 0.2.0
+
+| Component | Builds | Licence / terms |
+|-----------|--------|-----------------|
+| Firebase Analytics (Google) | both | Google APIs Terms of Service and Firebase terms (proprietary SDK) |
+| Google Mobile Ads SDK (AdMob) | Play | Google Mobile Ads SDK terms (proprietary) |
+| Google User Messaging Platform | Play | Google terms (proprietary) |
+| Google Play Billing Library 8.3.0 | Play | Android Software Development Kit License |
+| ONNX Runtime 1.29.0 | both | MIT |
+
+The wake word in release builds uses the Vosk model already listed above (Apache 2.0), with a
+small "hey jarvis" grammar. The openWakeWord "hey jarvis" model (CC BY-NC-SA 4.0) is still never
+shipped; it is only used if a developer puts it in their own debug build.

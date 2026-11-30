@@ -12,15 +12,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.shilex.android.Branding
+import app.shilex.android.BuildConfig
 import app.shilex.android.Diag
 import app.shilex.android.MainActivity
 import app.shilex.android.local.ActivityLog
+import app.shilex.android.local.LocalActions
 import app.shilex.android.local.LocalCommand
+import app.shilex.android.local.LocalTurn
 import app.shilex.android.local.MediaKey
+import app.shilex.android.local.NavRouter
+import app.shilex.android.local.SkippedSteps
+import app.shilex.android.local.Steps
 import app.shilex.android.learn.Habits
 import app.shilex.android.data.Settings as AppSettings
 import app.shilex.android.R
 import app.shilex.android.control.ControlService
+import app.shilex.android.control.LockedUse
 import app.shilex.android.live.FunctionCall
 import app.shilex.android.live.FunctionResult
 import app.shilex.android.tools.AppTools
@@ -73,7 +80,9 @@ class ToolRunner(
 ) : ToolHost {
     private val tools = (
         CommsTools.all() + ClockTools.all() + ReminderTools.all() + MediaTools.all() + InfoTools.all() +
-            ScreenTools.all() + AppTools.all() + BookingTools.all() + DeviceTools.all() + NotifyTools.all() + CalendarTools.all() + MailTools.all() + MemoryTools.all()
+            // Play build: no tool lets Gemini read or operate the screen (Play's Accessibility policy).
+            (if (BuildConfig.AI_SCREEN_CONTROL) ScreenTools.all() + BookingTools.all() else emptyList()) +
+            AppTools.all() + DeviceTools.all() + NotifyTools.all() + CalendarTools.all() + MailTools.all() + MemoryTools.all()
         ).associateBy { it.name }
 
     private val duplicates = DuplicateGuard()
@@ -82,12 +91,19 @@ class ToolRunner(
     private class Pending(val intent: Intent, val label: String, val then: (suspend () -> String?)?)
 
     @Volatile private var pending: Pending? = null
+    // What the user said and which tools ran since the last turn, for [afterTurn].
+    private val heard = StringBuffer()
+    @Volatile private var offDone = false
+    @Volatile private var dictatingAt = -DICTATION_MS
+    private val used = Collections.synchronizedList(mutableListOf<SkippedSteps.Used>())
 
     fun declarations(): JSONArray = JSONArray().apply {
         tools.values.filter { Capabilities.of(it.name) != null }.forEach { put(it.declaration()) }
     }
 
     fun handle(calls: List<FunctionCall>) {
+        calls.forEach { used += SkippedSteps.Used(it.name, it.args.optString("action")) }
+        if (calls.any { it.name in DICTATION_TOOLS }) dictatingAt = android.os.SystemClock.elapsedRealtime()
         scope.launch(Dispatchers.Default) {
             val results = calls.map { call ->
                 // Only tools in the capability registry run; the model can't invent others.
@@ -98,6 +114,9 @@ class ToolRunner(
                 val clean = trust.mayLearn
                 val response = if (tool == null) {
                     Results.failed("unknown_tool", "There is no tool called ${call.name}.")
+                } else if (LockedUse.locked(context) && !LockedUse.allowsTool(call.name)) {
+                    Diag.i("tool: ${call.name} refused, phone locked")
+                    Results.failed("locked", LockedUse.TOOL_REFUSAL)
                 } else if (sensitive && !duplicates.allow(call.name, args)) {
                     Diag.w("tool: ${call.name} refused as a duplicate")
                     Results.failed("duplicate", "This exact action was just done. Tell the user; repeat only if they ask again in new words.")
@@ -144,6 +163,79 @@ class ToolRunner(
     fun userSpoke(text: String = "") {
         trust.userSpoke()
         Replies.heard(text)
+        heard.append(text)
+        if (text.isNotBlank()) Habits.get(context).stopExpecting()
+        offCommand(heard.toString())
+        phoneCommand(heard.toString())
+    }
+
+    /** Numbers and taps have no Gemini tool: said in a chat, the chat ends and the phone does them. */
+    private fun phoneCommand(said: String) {
+        if (offDone || android.os.SystemClock.elapsedRealtime() - dictatingAt < DICTATION_MS) return
+        val words = said.trim().split(Regex("\\s+"))
+        val numbersOn = app.shilex.android.control.ControlService.instance?.numbers?.showing == true
+        val tail = (1..minOf(4, words.size)).map { words.takeLast(it).joinToString(" ") }.firstOrNull { t ->
+            when (NavRouter.match(t)) {
+                LocalCommand.ShowNumbers, LocalCommand.HideNumbers, LocalCommand.ShowGrid -> true
+                is LocalCommand.TapNumber -> numbersOn
+                else -> false
+            }
+        } ?: return
+        offDone = true
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            Diag.i("tool: phone command in a Gemini chat, handing back to the phone")
+            app.shilex.android.assistant.VoiceSession.get(context).stop("phone command")
+            LocalTurn.get(context).takeOver(tail)
+        }
+    }
+
+    /** "Turn off Jarvis" or "microphone off" said inside a Gemini chat works as it does on the phone. */
+    private fun offCommand(said: String) {
+        // While a message is being written, "Jarvis band karo" may be its words, not a command.
+        if (offDone || android.os.SystemClock.elapsedRealtime() - dictatingAt < DICTATION_MS) return
+        val words = app.shilex.android.local.HindiWords.latin(said).lowercase().replace(Regex("[^a-z ]"), " ").trim().split(Regex("\\s+"))
+        val endings = (1..minOf(5, words.size)).map { words.takeLast(it).joinToString(" ") }
+        val command = when {
+            NavRouter.endsWithTurnOff(said) -> LocalCommand.TurnOff
+            endings.any { NavRouter.match(it) == LocalCommand.HandsFreeOff } -> LocalCommand.HandsFreeOff
+            // A plain "stop" ends the chat only (Gemini often mishears "Jarvis": "John Wick ban karo").
+            endings.any { it in CHAT_STOPS } -> {
+                offDone = true
+                Diag.i("tool: chat ended by the user")
+                return android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    app.shilex.android.assistant.VoiceSession.get(context).stop("user said stop")
+                    LocalTurn.get(context).speak("Okay.")
+                }.let { }
+            }
+            else -> return
+        }
+        offDone = true
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            LocalTurn.get(context).speak(LocalActions(context).run(command).reply)
+        }
+    }
+
+    /**
+     * Gemini's turn ended: a simple phone action the user asked for alongside other requests,
+     * which Gemini didn't touch, is done on the phone now and Gemini is told ([SkippedSteps]).
+     */
+    fun afterTurn() {
+        Habits.get(context).stopExpecting() // only the first request's own tools teach its words
+        val missed = SkippedSteps.find(heard.toString(), used.toList())
+        // Numbers and names only: the plan's outline and the tools used, never the words.
+        if (heard.isNotEmpty()) Diag.i("tool: turn check (${Steps.shape(heard.toString())}; tools ${used.joinToString { it.tool }.ifEmpty { "none" }})")
+        heard.setLength(0)
+        used.clear()
+        offDone = false
+        if (missed.isEmpty()) return
+        Diag.i("tool: Gemini skipped ${missed.size} phone step(s); the phone did them")
+        val actions = LocalActions(context)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            val done = missed.filter { runCatching { !actions.run(it).reply.startsWith("Sorry") }.getOrDefault(false) }
+            if (done.isNotEmpty()) {
+                note("The user also asked for this and the phone has now done it: ${done.joinToString(" and ") { SkippedSteps.describe(it) }}. Tell them in one short sentence.")
+            }
+        }
     }
 
     /** JARVIS's own Allow card, which only a finger can press. No card (control off): not allowed. */
@@ -259,6 +351,11 @@ class ToolRunner(
     }
 
     companion object {
+        /** Tools that take the user's words as content (a message, typed text). */
+        private val DICTATION_TOOLS = setOf("reply_prepare", "reply_send", "whatsapp_send", "sms_send", "email_compose", "ui_type")
+        private const val DICTATION_MS = 60_000L
+        private val CHAT_STOPS = setOf("band karo", "ban karo", "bandh karo", "band kar do", "bas", "bas karo", "stop", "stop it", "bye", "that s all", "thats all", "goodbye")
+
         /** What the model is told after the user answered a permission request. */
         fun permissionNote(permission: String, granted: Boolean): String {
             val what = permission.substringAfterLast('.').replace('_', ' ').lowercase()

@@ -1,6 +1,7 @@
 package app.shilex.android.live
 
 import app.shilex.android.Diag
+import app.shilex.android.data.LiveModels
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -22,6 +23,8 @@ class LiveClient(private val http: OkHttpClient) {
 
     fun connect(apiKey: String, setup: LiveProtocol.Setup, listener: Listener) {
         close()
+        LiveModels.refreshIfDue(http, apiKey)
+        var ready = false
         // The key goes in a header, not the URL, so it never shows up in logs.
         val request = Request.Builder()
             .url(URL)
@@ -38,7 +41,12 @@ class LiveClient(private val http: OkHttpClient) {
 
             private fun deliver(text: String) {
                 if (socket == null) return
-                LiveProtocol.parse(text).forEach(listener::onEvent)
+                val events = LiveProtocol.parse(text)
+                if (!ready && LiveEvent.SetupComplete in events) {
+                    ready = true
+                    LiveModels.worked(setup.model)
+                }
+                events.forEach(listener::onEvent)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -49,6 +57,7 @@ class LiveClient(private val http: OkHttpClient) {
                 if (socket !== webSocket) return
                 socket = null
                 Diag.w("socket closed by server: code=$code reason=${Diag.clean(reason)}")
+                if (!ready && code != 1000) LiveModels.failed(setup.model)
                 listener.onClosed(LiveProtocol.describeClose(code, reason))
             }
 
@@ -59,6 +68,8 @@ class LiveClient(private val http: OkHttpClient) {
                     "socket failed: ${t.javaClass.simpleName} ${Diag.clean(t.message)} " +
                         "http=${response?.code ?: "-"} ${Diag.clean(response?.message)}",
                 )
+                // A refused model (HTTP 4xx) moves to the next one; a network drop doesn't.
+                if (!ready && response?.code in MODEL_REFUSED) LiveModels.failed(setup.model)
                 listener.onClosed(LiveProtocol.describeClose(response?.code ?: -1, response?.message.orEmpty()))
             }
         })
@@ -79,6 +90,7 @@ class LiveClient(private val http: OkHttpClient) {
     }
 
     private companion object {
+        val MODEL_REFUSED = setOf(400, 403, 404, 429)
         const val URL = "wss://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     }

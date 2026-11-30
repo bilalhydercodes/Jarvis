@@ -13,9 +13,68 @@ import app.shilex.android.control.ControlService
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-/** Play a named song in a music app, and pause / skip whatever is playing. */
+/** Play a video on YouTube or a song in a music app, and pause / skip whatever is playing. */
 object MediaTools {
-    fun all(): List<PhoneTool> = listOf(PlaySong, MediaControl)
+    fun all(): List<PhoneTool> = listOf(PlayVideo, PlaySong, MediaControl)
+
+    /**
+     * Pressing Play by itself is a fixed script, but in the Play build an AI request never taps
+     * the screen (Play's Accessibility rules), so there the user taps Play.
+     */
+    private val autoPress get() = app.shilex.android.BuildConfig.AI_SCREEN_CONTROL
+
+    private object PlayVideo : PhoneTool {
+        override val name = "play_video"
+
+        override fun declaration() = Schema.function(
+            name,
+            "Plays a video on YouTube: a YouTuber or channel (e.g. \"Sourav Joshi vlog\"), vlogs, trailers, " +
+                "episodes, podcasts, tutorials, reviews, comedy, news, cartoons, or anything the user wants to " +
+                "watch. Use this, not play_song, unless the user clearly wants only a song or music.",
+            Schema.string("query", "What to search on YouTube, in the user's words, e.g. \"Sourav Joshi vlog\".", required = true),
+        )
+
+        override suspend fun run(args: JSONObject, host: ToolHost): JSONObject {
+            val query = args.text("query")
+            if (query.isEmpty()) return Results.failed("no_query", "Ask what to watch.")
+            val youtube = app.shilex.android.local.YouTubePick.YOUTUBE
+            val search = Intent(Intent.ACTION_SEARCH).setPackage(youtube).putExtra(SearchManager.QUERY, query)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            val intent = if (search.resolveActivity(host.context.packageManager) != null) {
+                search
+            } else {
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}"))
+            }
+            if (intent !== search || !autoPress || ControlService.instance == null) {
+                return host.openApp(intent, "YouTube", "YouTube will open on \"$query\" after you speak; the user taps the video.")
+            }
+            return host.openApp(
+                intent,
+                "YouTube",
+                "YouTube will open on \"$query\" after you speak and ${Branding.ASSISTANT_NAME} will play the top video.",
+            ) { pressFirst(host) }
+        }
+
+        private suspend fun pressFirst(host: ToolHost): String? {
+            val control = ControlService.instance ?: return "Phone control turned off; tell the user to tap the video."
+            val youtube = app.shilex.android.local.YouTubePick.YOUTUBE
+            if (!control.waitFor(youtube, OPEN_WAIT_MS)) return "YouTube didn't open in time; tell the user to tap the video."
+            repeat(TRIES) {
+                delay(600)
+                val video = app.shilex.android.local.YouTubePick.firstVideo(control, host.context.resources.displayMetrics.widthPixels)
+                if (video != null) {
+                    if (!control.click(video)) return "The tap was refused; tell the user to tap the video."
+                    Diag.i("youtube: pressed the first video (gemini)")
+                    host.endSessionSoon()
+                    return null
+                }
+            }
+            return "${Branding.ASSISTANT_NAME} couldn't find a video; tell the user to tap one, or say show numbers."
+        }
+
+        private const val OPEN_WAIT_MS = 8_000L
+        private const val TRIES = 16
+    }
 
     private val APPS = mapOf(
         "youtube_music" to "com.google.android.apps.youtube.music",
@@ -27,8 +86,8 @@ object MediaTools {
 
         override fun declaration() = Schema.function(
             name,
-            "Opens a music app on a song, artist, album or playlist. Free accounts only show the results, " +
-                "so the user taps Play.",
+            "Opens a music app on a song, singer, album or playlist. Only for songs and music; for " +
+                "YouTubers, vlogs, videos or anything to watch, use play_video.",
             Schema.string("query", "What to play, e.g. \"Kesariya Arijit Singh\".", required = true),
             Schema.string("app", "Music app, if the user named one.", choices = APPS.keys.toList()),
         )
@@ -46,7 +105,7 @@ object MediaTools {
             } else {
                 Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=${Uri.encode(query)}"))
             }
-            if (intent !== play || ControlService.instance == null) {
+            if (intent !== play || !autoPress || ControlService.instance == null) {
                 return host.openApp(
                     intent,
                     "music",
@@ -73,7 +132,7 @@ object MediaTools {
                 // A song already open full screen hides the new results; minimise it once.
                 if (!collapsedPlayer && control.findFirst { "audio_video_switch_toggle" in it.viewIdResourceName.orEmpty() } != null) {
                     collapsedPlayer = true
-                    control.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    control.globalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                     delay(700)
                 }
                 // Song or album: "Play <title>". Artist: "Shuffle <name>". Later tries: the

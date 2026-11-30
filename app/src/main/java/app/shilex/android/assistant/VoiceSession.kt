@@ -16,6 +16,7 @@ import app.shilex.android.audio.pcmLevel
 import app.shilex.android.data.KeyCheckResult
 import app.shilex.android.data.KeyVault
 import app.shilex.android.data.Settings
+import app.shilex.android.data.UsageStats
 import app.shilex.android.data.checkGeminiKey
 import app.shilex.android.live.LiveClient
 import app.shilex.android.live.LiveEvent
@@ -85,7 +86,7 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
     /** Loudness of the user's voice or the reply, 0..1, so the orb can move with it. */
     val level: StateFlow<Float> = _level.asStateFlow()
 
-    @Volatile private var wanted = false
+    @Volatile private var wanted = false; @Volatile private var startedAt = 0L
     @Volatile private var musicAsked = false // a tool started music: don't pause it again
     @Volatile private var pendingText: String? = null
 
@@ -94,21 +95,17 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
     @Volatile private var resumeHandle: String? = null
     @Volatile private var droppingReply = false
     @Volatile private var lastActivity = 0L
-    private var retries = 0
-    private var watchdog: Job? = null
+    private var retries = 0; private var watchdog: Job? = null
 
     // Timings for the diagnostic log (never the words themselves).
     private var connectAt = 0L
-    @Volatile private var heardUser = false
-    @Volatile private var voiceAt = 0L
-    @Volatile private var replyStarted = false
-    @Volatile private var mutedChunks = 0
-    @Volatile private var loudest = 0
+    @Volatile private var heardUser = false; @Volatile private var replyStarted = false
+    @Volatile private var voiceAt = 0L; @Volatile private var mutedChunks = 0; @Volatile private var loudest = 0
 
     suspend fun saveKey(key: String): String? {
         val trimmed = key.trim()
         if (trimmed.isEmpty()) return "Paste your Gemini key first."
-        return when (val result = checkGeminiKey(http, trimmed, settings.model)) {
+        return when (val result = checkGeminiKey(http, trimmed)) {
             KeyCheckResult.Ok -> {
                 vault.write(KeyVault.GEMINI_KEY, trimmed)
                 _state.update { it.copy(hasKey = true, problem = null) }
@@ -144,6 +141,7 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
         VoiceService.start(app)
         ControlService.instance?.overlay?.stopped = false
         lastActivity = SystemClock.elapsedRealtime()
+        startedAt = lastActivity
         connect()
         watchdog = scope.launch {
             var musicChecks = 0
@@ -164,7 +162,7 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
                     stop("music playing")
                 } else if (SystemClock.elapsedRealtime() - lastActivity > IDLE_MS) {
                     stop("idle for 3 minutes")
-                    _state.update { it.copy(problem = "Stopped listening after 3 quiet minutes.") }
+                    _state.update { it.copy(problem = VoiceService.IDLE_PROBLEM) }
                 }
             }
         }
@@ -173,6 +171,8 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
     /** Ends the session; [reason] goes to the diagnostic log. */
     fun stop(reason: String) {
         if (wanted) Diag.i("session: stop ($reason)")
+        // One Gemini conversation in which the user was heard counts as one task (opt-in usage counts).
+        if (wanted && lastActivity > startedAt) UsageStats.geminiDone(app, reason, SystemClock.elapsedRealtime() - startedAt)
         wanted = false
         wave.watch(false)
         VoiceService.stop(app)
@@ -239,7 +239,7 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
             systemInstruction = Instructions.build(
                 settings.replyLanguage,
                 java.time.ZonedDateTime.now(),
-                if (settings.learning) Habits.get(app).summary(java.time.LocalTime.now().hour) else "",
+                if (settings.learning) Habits.get(app).summaryUnlessLocked(app, java.time.LocalTime.now().hour) else "",
             ),
             voice = settings.voice,
             languages = settings.speechLanguages,
@@ -310,7 +310,7 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
                     if (wanted && _state.value.phase == Phase.Speaking) {
                         _state.update { it.copy(phase = Phase.Listening) }
                     }
-                    if (wanted) tools.openPending()
+                    if (wanted) tools.openPending().also { tools.afterTurn() }
                 }
             }
             is LiveEvent.ToolCall -> {
@@ -379,7 +379,6 @@ class VoiceSession private constructor(private val app: Application) : LiveClien
         mutedChunks = 0
         loudest = 0
         talkOver.reset()
-
         heardUser = false
         voiceAt = 0
         replyStarted = false

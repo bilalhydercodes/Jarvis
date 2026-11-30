@@ -15,6 +15,28 @@ sealed interface LocalCommand {
     data class Alarm(val hour: Int, val minute: Int, val period: Period?) : LocalCommand
     data class OpenApp(val name: String) : LocalCommand
     data object Stop : LocalCommand
+
+    // Hands-free navigation (NavRouter), carried out through phone control.
+    data object Back : LocalCommand
+    data object Home : LocalCommand
+    data class Scroll(val down: Boolean) : LocalCommand
+    data object ShowNumbers : LocalCommand
+    data object ShowGrid : LocalCommand
+    data object HideNumbers : LocalCommand
+    data class TapNumber(val number: Int) : LocalCommand
+    /** [query] empty: play whatever YouTube shows first. */
+    data class PlayVideo(val query: String) : LocalCommand
+    data object HandsFreeOff : LocalCommand
+    /** Presses YouTube's "Skip ad"; with no ad on screen it acts as Next. */
+    data object SkipAd : LocalCommand
+    /** "Tap Subscribe": the visible control with that label (asks for a number if several). */
+    data class TapLabel(val label: String) : LocalCommand
+    /** What can be said, briefly. */
+    data object Help : LocalCommand
+    /** Ends this turn; the wake word keeps listening ("Hey Jarvis" starts again). */
+    data object StopListening : LocalCommand
+    /** "Turn off Jarvis": the control session ends (display timeout back to normal); standby stays if on. */
+    data object TurnOff : LocalCommand
 }
 
 enum class MediaKey { Play, Pause, Next, Previous }
@@ -28,11 +50,21 @@ enum class Period { Am, Pm }
  * right answer.
  */
 object LocalRouter {
+    /**
+     * True when the recogniser's guesses disagree about a number ("3" vs "13"): then the user is
+     * asked again rather than JARVIS picking one.
+     */
+    fun unsureNumber(alternatives: List<String>): Boolean =
+        alternatives.take(3).mapNotNull { (NavRouter.match(it) as? LocalCommand.TapNumber)?.number }.distinct().size > 1
+
     /** The first recogniser alternative that matches wins. */
-    fun match(alternatives: List<String>): LocalCommand? = alternatives.firstNotNullOfOrNull { match(it) }
+    fun match(alternatives: List<String>): LocalCommand? = alternatives.withIndex().firstNotNullOfOrNull { (i, text) ->
+        match(text)?.also { if (i > 0) app.shilex.android.Diag.i("local: matched guess ${i + 1} of ${alternatives.size}") }
+    }
 
     fun match(text: String): LocalCommand? {
-        val s = normalize(text)
+        NavRouter.match(text)?.let { return it }
+        val s = normalize(HindiWords.latin(text))
         if (s.isEmpty()) return null
         if (MORE.containsMatchIn(s)) return null // several requests or a message: Gemini's job
         return stop(s) ?: timer(s) ?: alarm(s) ?: torch(s) ?: volume(s) ?: mute(s) ?: media(s) ?: battery(s) ?: time(s)
@@ -143,7 +175,7 @@ object LocalRouter {
             has(s, "pause") || (music && has(s, "band", "stop", "roko", "rok")) -> LocalCommand.Media(MediaKey.Pause)
             s in PLAYS -> LocalCommand.Media(MediaKey.Play)
             s in setOf("next", "skip") || (music && has(s, "next", "agla", "skip")) -> LocalCommand.Media(MediaKey.Next)
-            s in setOf("previous", "back") || (music && has(s, "previous", "pichla", "pichhla")) ->
+            s == "previous" || (music && has(s, "previous", "pichla", "pichhla")) ->
                 LocalCommand.Media(MediaKey.Previous)
             else -> null
         }

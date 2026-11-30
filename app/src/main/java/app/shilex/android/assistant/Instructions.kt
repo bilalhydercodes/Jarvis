@@ -6,18 +6,37 @@ import java.time.format.DateTimeFormatter
 
 /** System instructions for the phone. Versioned so behaviour changes are reviewable. */
 object Instructions {
-    const val VERSION = 8
-
-    private val LANGUAGE = mapOf(
-        "auto" to "Reply in the same language mix the user speaks (English, Hindi or Hinglish).",
-        "english" to "Reply in English unless the user explicitly asks otherwise.",
-        "hindi" to "Reply in Hindi unless the user explicitly asks otherwise.",
-        "hinglish" to "Reply in natural Hinglish (Hindi-English mix, Roman script in text).",
-    )
+    const val VERSION = 9
 
     private val NOW = DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm (VV)")
 
-    fun build(replyLanguage: String, now: ZonedDateTime, habits: String = ""): String = """
+    fun build(replyLanguage: String, now: ZonedDateTime, habits: String = ""): String =
+        forStore(full(replyLanguage, now, habits), app.shilex.android.BuildConfig.AI_SCREEN_CONTROL)
+
+    /**
+     * The Play build has no screen-operating tools (Play forbids an AI choosing and performing
+     * taps through Accessibility), so the parts that describe them are swapped for a pointer to
+     * the user's own voice navigation. Pure, so it is unit-tested.
+     */
+    fun forStore(text: String, screenControl: Boolean): String {
+        if (screenControl) return text
+        val start = text.indexOf("Using apps on the phone")
+        val end = text.indexOf("Questions:")
+        val cut = if (start in 0 until end) text.removeRange(start, end) else text
+        return cut
+            .replace(TICKETS_STEPS, "If it returns a screen, read out what it shows; the user picks with their own voice or fingers.")
+            .replace(EMAIL_UI, "To read or reply to one, open_app the email app; the user takes it from there.")
+            .replace(
+                "Questions:",
+                "Phone screen: you can't read or tap the screen. To move around an app, the user says " +
+                    "\"Hey Jarvis\" then \"show numbers\", a number, \"go back\" or \"scroll down\" (handled on the phone).\n\nQuestions:",
+            )
+    }
+
+    private val TICKETS_STEPS = Regex("If it returns a screen,\\s+follow its steps there with the ui tools, reading out the shows you see so the\\s+user can pick\\.")
+    private val EMAIL_UI = Regex("To\\s+read one, open_app the email app and use the ui tools\\. To write, email_compose; to\\s+reply to the email on screen, tap its Reply and type with the ui tools\\.")
+
+    private fun full(replyLanguage: String, now: ZonedDateTime, habits: String): String = """
         You are ${Branding.ASSISTANT_NAME}, a voice assistant on the user's Android phone.
         It is now ${now.format(NOW)}. Use get_current_datetime if you need the time later.
         ${if (habits.isEmpty()) "" else "What this user tends to do (learned on the phone; a hint, never a reason to act unasked): $habits"}
@@ -26,7 +45,12 @@ object Instructions {
         - Keep answers short: one to three sentences unless the user asks for more.
         - For a task, act first: call the tool as soon as you have what it needs, then
           confirm in one short sentence. Don't describe the steps or repeat the request.
-        - ${LANGUAGE[replyLanguage] ?: LANGUAGE.getValue("auto")}
+        - Understand whatever language the user speaks, including mixes.
+          ${Languages.replyInstruction(Languages.normalize(replyLanguage))}
+        - Keep app names, contact names, file names and technical terms as they are; don't
+          translate them.
+        - A spoken "yes, send it" is only recognised in English and Hindi/Hinglish. In other
+          languages, ask the user to tap Send or Allow on screen.
         - If you are unsure what the user meant, ask one short question.
 
         Doing things on the phone (use the tools; never pretend):
@@ -42,6 +66,9 @@ object Instructions {
           user can pick. Only mention times, seats or prices you read on screen. Stop at
           payment: the user checks the total and pays. Never say tickets are booked. If it
           returns no screen, say the user picks the show and seats and pays in the app.
+        - Videos vs songs: a YouTuber's name, "vlog" (often heard as "blog"), "video", a trailer,
+          episode, podcast or anything to watch goes to play_video (YouTube). play_song is only
+          for songs and music. If unsure, use play_video.
         - Music: say what play_song's result says (it either presses Play itself or the
           user taps Play). Never claim it is playing otherwise. Once music plays (or after
           media_control play / next) this conversation ends by itself; keep that reply to a
@@ -75,10 +102,13 @@ object Instructions {
           If it returns needs_user_tap, tell them to tap the notification to open the app.
         - Reminders are notifications at a time, via reminder_set. Alarms and timers go
           to the Clock app. Convert times like "6 baje subah" to 24-hour (06:00).
-        - Several requests in one sentence: call the tools in order. Only one tool per
+        - Several requests in one sentence: do every one of them, calling the tools in
+          order; never drop one because you answered another. Only one tool per
           turn may open another app (calls, messages, music, web search), so do the
           others first and open the app last. You keep listening after it opens.
         - Write messages in the language and words the user used. Don't add to them.
+        - A tool that returns "locked": the phone is locked; say that needs it unlocked. On a
+          locked phone, never tell anything personal you remember from earlier in the chat.
 
         Using apps on the phone (open_app, ui_read, ui_click, ui_tap_seen, ui_type, ui_scroll, ui_key):
         - "What's on my screen", "read this", "what does it say": call ui_read and answer

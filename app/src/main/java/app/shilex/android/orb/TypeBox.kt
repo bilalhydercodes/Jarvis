@@ -1,8 +1,6 @@
 package app.shilex.android.orb
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.PixelFormat
 import android.view.Gravity
 import android.view.WindowManager
@@ -34,7 +32,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import app.shilex.android.Branding
 import app.shilex.android.Diag
-import app.shilex.android.assistant.VoiceSession
+import app.shilex.android.local.LocalTurn
 import app.shilex.android.ui.ShilexTheme
 
 /**
@@ -109,11 +107,9 @@ object TypeBox {
         box.close()
     }
 
+    /** Phone commands run on the phone (offline too); the rest goes to Gemini ([LocalTurn.typed]). */
     private fun send(context: Context, text: String) {
-        val micAllowed = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val session = VoiceSession.get(context)
-        if (!micAllowed || !session.state.value.hasKey) return FloatingOrb.openApp(context)
         Diag.i("orb: typed request")
-        session.start(text)
+        LocalTurn.get(context).typed(text)
     }
 }

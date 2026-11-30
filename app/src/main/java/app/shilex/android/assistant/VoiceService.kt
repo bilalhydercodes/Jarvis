@@ -18,16 +18,31 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import app.shilex.android.control.ControlSession
+import app.shilex.android.control.LockScreen
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.shilex.android.Branding
 import app.shilex.android.Diag
 import app.shilex.android.MainActivity
 import app.shilex.android.R
+import app.shilex.android.data.Network
 import app.shilex.android.data.Settings
 import app.shilex.android.local.LocalTurn
 import app.shilex.android.wake.WakeListener
-import app.shilex.android.wake.WakeWordModel
+import app.shilex.android.wake.WakePhrase
+import app.shilex.android.wake.WakeEngine
+import app.shilex.android.wake.WakeState
 
 /**
  * Keeps JARVIS running while the user is in other apps, with the notification Android
@@ -36,6 +51,7 @@ import app.shilex.android.wake.WakeWordModel
  */
 class VoiceService : Service() {
     private val main = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var wake: WakeListener
     private var foreground = false
 
@@ -46,6 +62,7 @@ class VoiceService : Service() {
         super.onCreate()
         wake = WakeListener(this, ::onWake)
         instance = this
+        watchState()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -56,7 +73,10 @@ class VoiceService : Service() {
                 VoiceSession.get(this).stop("notification Stop")
             }
             ACTION_WAKE_OFF -> {
-                Settings(this).wakeWord = false
+                Settings(this).apply {
+                    wakeWord = false
+                    handsFree = false
+                }
                 Diag.i("wake: turned off from the notification")
             }
         }
@@ -65,7 +85,9 @@ class VoiceService : Service() {
     }
 
     override fun onDestroy() {
+        _wakeState.value = WakeState.Off
         wake.stop()
+        scope.cancel()
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -82,10 +104,12 @@ class VoiceService : Service() {
             return
         }
         if (wakeWordWanted(this)) {
-            show(wakeNotification())
+            show(wakeNotification(wake.state.value))
             // Let the session's mic close before the wake listener opens its own.
             main.postDelayed({
-                if (!VoiceSession.get(this).active && !setupActive && !wake.start()) Diag.w("wake: couldn't start")
+                // Checked again: "microphone off" or a new turn may have come in meanwhile.
+                val still = wakeWordWanted(this) && !VoiceSession.get(this).active && !LocalTurn.get(this).active && !setupActive
+                if (still && !wake.start()) Diag.w("wake: couldn't start")
             }, MIC_HANDOVER_MS)
             return
         }
@@ -94,13 +118,57 @@ class VoiceService : Service() {
     }
 
     private fun onWake() {
+        // The wake phrase is activation only, never identity. On a locked phone it either points to
+        // the phone's own unlock (control/LockScreen) or, if the user chose, allows only what is safe
+        // for anyone near the phone (control/LockedUse); the screen stays locked either way.
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
-            Diag.i("wake: phone locked, ignored")
-            return
+            if (!Settings(this).lockScreenUse) {
+                Diag.i("wake: phone locked")
+                LockScreen.onWake(this)
+                return
+            }
+            Diag.i("wake: phone locked, safe requests and confirmed calls only")
+        } else {
+            LockScreen.wakeDisplay(this)
+            ControlSession.start(this) // the display stays awake until "Jarvis off" or the power button
         }
-        runCatching { ToneGenerator(AudioManager.STREAM_SYSTEM, 70).startTone(ToneGenerator.TONE_PROP_BEEP, 150) }
-        if (Settings(this).localCommands && LocalTurn.get(this).start()) return
+        if (Settings(this).localCommands && LocalTurn.get(this).start(fromWake = true)) return
+        listeningTone()
         VoiceSession.get(this).start()
+    }
+
+    private fun watchState() {
+        // A conversation that ends with a problem (connection lost, mic busy) says it aloud: a
+        // user who can't see the screen would otherwise just hear silence.
+        scope.launch {
+            VoiceSession.get(this@VoiceService).state.map { it.problem }.distinctUntilChanged().collect { problem ->
+                if (problem == null || problem == IDLE_PROBLEM) return@collect
+                val offline = if (!Network.online(this@VoiceService)) " There's no internet." else ""
+                LocalTurn.get(this@VoiceService).speak(problem + offline)
+            }
+        }
+        scope.launch {
+            var busySince = 0L
+            wake.state.collect { state ->
+                _wakeState.value = state
+                if (foreground && !VoiceSession.get(this@VoiceService).active && !LocalTurn.get(this@VoiceService).active && !setupActive) {
+                    if (wakeWordWanted(this@VoiceService)) show(wakeNotification(state))
+                }
+                // Heard, not just shown: a tone when the mic is taken, a word when it comes back.
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (state == WakeState.MicBusy && busySince == 0L) {
+                    busySince = now
+                    if (!inCall()) micBusyTone()
+                } else if (state == WakeState.Listening && busySince > 0L) {
+                    if (now - busySince > MIC_BACK_NOTE_MS && !inCall()) LocalTurn.get(this@VoiceService).speak("Listening again. Say Hey Jarvis.")
+                    busySince = 0L
+                }
+            }
+        }
+    }
+
+    private fun inCall(): Boolean = getSystemService(AudioManager::class.java).mode.let {
+        it == AudioManager.MODE_IN_CALL || it == AudioManager.MODE_IN_COMMUNICATION || it == AudioManager.MODE_RINGTONE
     }
 
     private fun show(notification: Notification) {
@@ -121,9 +189,17 @@ class VoiceService : Service() {
 
     // Standby: Android requires a notification while the mic is on; this one stays silent,
     // folded at the bottom of the shade and out of the status bar.
-    private fun wakeNotification() = builder(STANDBY_CHANNEL)
-        .setContentTitle("Say \"${WakeWordModel.PHRASE}\" to talk")
-        .setContentText("Heard on this phone only; nothing is sent until you say it.")
+    private fun wakeNotification(state: WakeState) = builder(STANDBY_CHANNEL)
+        .setContentTitle(
+            if (state == WakeState.MicBusy) "Microphone busy: another app is using it" else "Say \"${WakePhrase.PHRASE}\" to talk",
+        )
+        .setContentText(
+            if (state == WakeState.MicBusy) {
+                "${Branding.ASSISTANT_NAME} keeps trying and listens again once it's free."
+            } else {
+                "Heard on this phone only. Say \"${WakePhrase.PHRASE}, hands-free off\" or tap Turn off."
+            },
+        )
         .addAction(0, "Turn off", action(ACTION_WAKE_OFF, 2))
         .build()
 
@@ -152,6 +228,13 @@ class VoiceService : Service() {
     )
 
     companion object {
+        /** The quiet-timeout note: the user stopped talking, so it isn't said aloud. */
+        const val IDLE_PROBLEM = "Stopped listening after 3 quiet minutes."
+
+        private val _wakeState = MutableStateFlow(WakeState.Off)
+        /** What the wake listener is really doing now (not the setting): for truthful screens. */
+        val wakeState: StateFlow<WakeState> = _wakeState.asStateFlow()
+        private const val MIC_BACK_NOTE_MS = 5_000L
         private const val CHANNEL = "listening"
         private const val STANDBY_CHANNEL = "wake_standby"
         private const val NOTIFICATION_ID = 1
@@ -162,8 +245,8 @@ class VoiceService : Service() {
         @Volatile private var instance: VoiceService? = null
 
         fun wakeWordWanted(context: Context): Boolean =
-            Settings(context).wakeWord &&
-                WakeWordModel.available(context) &&
+            Settings(context).let { it.wakeWord || it.handsFree } &&
+                WakeEngine.available(context) &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
         /**
@@ -176,10 +259,49 @@ class VoiceService : Service() {
                 it.update()
                 return
             }
+            // Hands-free is on but the microphone permission was taken away: say so, once per run,
+            // rather than leaving a user who can't see the screen in silence.
+            if (Settings(context).handsFree && !micAllowed(context) && !micNoticeGiven) {
+                micNoticeGiven = true
+                Diag.w("service: hands-free on, microphone permission missing")
+                LocalTurn.get(context).speak("Hands-free can't listen: the microphone permission is off. A caregiver needs to allow it for ${Branding.ASSISTANT_NAME}.")
+            }
+            if (micAllowed(context)) micNoticeGiven = false
             // Nothing to run; starting would oblige a notification Android then crashes without.
             if (!VoiceSession.get(context).active && !LocalTurn.get(context).active && !wakeWordWanted(context)) return
             runCatching { ContextCompat.startForegroundService(context, Intent(context, VoiceService::class.java)) }
                 .onFailure { Diag.w("service: could not start (${it.javaClass.simpleName})") }
+        }
+
+        /** A short beep that says "listening now" (after other audio has been paused). */
+        fun listeningTone() = tone(ToneGenerator.TONE_PROP_BEEP2, 180)
+
+        /** A short low blip that says "stopped listening, nothing heard" (no words over a video). */
+        fun stoppedTone() = tone(ToneGenerator.TONE_PROP_NACK, 120)
+
+        /** A low double tone: another app took the microphone, so "Hey Jarvis" can't be heard now. */
+        fun micBusyTone() = tone(ToneGenerator.TONE_SUP_ERROR, 300)
+
+        /** A short soft tone: the request is understood and is being worked on (Gemini is slower). */
+        fun workingTone() = tone(ToneGenerator.TONE_PROP_PROMPT, 60)
+
+        private fun micAllowed(context: Context) =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        @Volatile private var micNoticeGiven = false
+
+        /**
+         * Beep loudness on ToneGenerator's 0-100 scale (0.5 dB a step): 39 is 30% of the old 60,
+         * to match JARVIS's quieter voice ([app.shilex.android.audio.VoiceVolume]).
+         */
+        private const val TONE_LEVEL = 39
+
+        private fun tone(type: Int, ms: Int) {
+            runCatching {
+                val tone = ToneGenerator(AudioManager.STREAM_MUSIC, TONE_LEVEL)
+                tone.startTone(type, ms)
+                Handler(Looper.getMainLooper()).postDelayed({ tone.release() }, ms + 250L)
+            }
         }
 
         /** Pauses (or resumes) the wake listener while voice setup uses the mic. */

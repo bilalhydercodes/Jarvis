@@ -27,6 +27,7 @@ object Capabilities {
         Capability("reminder_set", "Set a reminder", Risk.Low),
         Capability("reminders_list", "List reminders", Risk.Low),
         Capability("reminder_cancel", "Cancel a reminder", Risk.Medium),
+        Capability("play_video", "Play a video on YouTube", Risk.Low),
         Capability("play_song", "Play a song", Risk.Low),
         Capability("media_control", "Control music", Risk.Low),
         Capability("device_control", "Phone controls", Risk.Low),

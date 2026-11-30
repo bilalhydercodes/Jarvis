@@ -60,9 +60,19 @@ fun ControlCard(modifier: Modifier = Modifier, showWhenOn: Boolean = false) {
     ) {
         Text("Phone control is off", color = Accent, fontSize = 15.sp)
         Text(
-            "Turn it on so ${Branding.ASSISTANT_NAME} can read your screen and tap, type and scroll " +
-                "when you ask, e.g. play a song or reply in WhatsApp. Send, call, delete and pay " +
-                "always wait for you to tap Allow. Banking, UPI, password and Settings apps are never read.",
+            if (app.shilex.android.BuildConfig.AI_SCREEN_CONTROL) {
+                "Turn it on so ${Branding.ASSISTANT_NAME} can read your screen and tap, type and scroll " +
+                    "when you ask, e.g. play a song or reply in WhatsApp. Send, call, delete and pay " +
+                    "always wait for you to tap Allow. Banking, UPI, password and Settings apps are never read."
+            } else {
+                // Play build: the prominent disclosure for the Accessibility service, exactly what it does.
+                "${Branding.ASSISTANT_NAME} uses Android's Accessibility service so you can use your phone by voice: " +
+                    "go back, go home, scroll, and tap a control by saying its number. To place the numbers it reads " +
+                    "which buttons are on screen, on this phone only; that is never stored or sent anywhere, and Gemini " +
+                    "never sees or operates your screen. It also presses Play after you ask for a song or video. Send, " +
+                    "call, delete and book always wait for a person to tap Allow; payments, passwords and banking apps " +
+                    "are never touched. Tap Turn on to agree and open Accessibility settings."
+            },
             color = Muted,
             fontSize = 13.sp,
             modifier = Modifier.padding(vertical = 6.dp),

@@ -38,7 +38,7 @@ class LocalRouterTest {
     fun mediaAndTorch() {
         check(Media(MediaKey.Pause), "Music pause kar do.", "pause", "gaana band karo", "stop music")
         check(Media(MediaKey.Play), "resume", "gaana chalao", "play music")
-        check(Media(MediaKey.Next), "next song", "agla gaana", "skip")
+        check(Media(MediaKey.Next), "next song", "agla gaana", "skip song")
         check(Media(MediaKey.Previous), "previous song", "pichla gaana")
         check(Torch(true), "Flashlight on karo.", "torch jalao", "turn on the flashlight")
         check(Torch(false), "torch band karo", "flashlight off")

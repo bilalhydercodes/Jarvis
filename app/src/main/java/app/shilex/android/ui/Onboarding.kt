@@ -39,6 +39,7 @@ import androidx.core.content.ContextCompat
 import app.shilex.android.Branding
 import app.shilex.android.assistant.AssistantViewModel
 import app.shilex.android.assistant.Phase
+import app.shilex.android.wake.WakePhrase
 import app.shilex.android.wake.WakeWordModel
 
 private enum class Step { Welcome, Key, LocalCloud, Mic, Wake, Control, Done }
@@ -59,7 +60,7 @@ fun Onboarding(assistant: AssistantViewModel, hasKey: Boolean, onFinished: () ->
         AnimatedContent(step, label = "step", modifier = Modifier.weight(1f)) { shown ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 24.dp)) {
                 when (shown) {
-                    Step.Welcome -> Page(Branding.ASSISTANT_NAME, "A voice assistant for your phone, in English, Hindi and Hinglish.") {
+                    Step.Welcome -> Page(Branding.ASSISTANT_NAME, "A voice assistant for your phone. Talk in your own language.") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
                             Orb(Phase.Listening, Modifier.size(180.dp))
                         }
@@ -72,6 +73,15 @@ fun Onboarding(assistant: AssistantViewModel, hasKey: Boolean, onFinished: () ->
                             Primary("Continue", next)
                         } else {
                             KeyForm(onSave = { key -> assistant.saveKey(key).also { if (it == null) next() } })
+                            TextButton(onClick = {
+                                if (assistant.addingKey) {
+                                    assistant.addingKey = false
+                                } else {
+                                    next()
+                                }
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text("Continue without a key (phone commands and hands-free only)")
+                            }
                         }
                     }
                     Step.LocalCloud -> Page("What runs where", "Simple commands never leave the phone. The rest goes to Gemini.") {
@@ -87,7 +97,7 @@ fun Onboarding(assistant: AssistantViewModel, hasKey: Boolean, onFinished: () ->
                         Primary("Continue", next)
                     }
                     Step.Mic -> MicStep(next)
-                    Step.Wake -> Page("Hands-free", "Say \"${WakeWordModel.PHRASE}\" instead of touching the phone. It listens on the phone only; nothing is sent until you say it.") {
+                    Step.Wake -> Page("Hands-free", "Say \"${WakePhrase.PHRASE}\" instead of touching the phone. It listens on the phone only; nothing is sent until you say it.") {
                         if (assistant.wakeWordAvailable && micAllowed()) {
                             var on by remember { mutableStateOf(assistant.wakeWordOn) }
                             Section(null) {
@@ -95,7 +105,7 @@ fun Onboarding(assistant: AssistantViewModel, hasKey: Boolean, onFinished: () ->
                                     on = it
                                     assistant.setWakeWord(it)
                                 }
-                                VoiceSetupRow(assistant.voiceSaved, assistant::recordVoiceSample, assistant::saveVoice, assistant::forgetVoice)
+                                if (assistant.voiceSamplesAvailable) VoiceSetupRow(assistant.voiceSaved, assistant::recordVoiceSample, assistant::saveVoice, assistant::forgetVoice)
                             }
                         } else {
                             Text(
@@ -112,7 +122,7 @@ fun Onboarding(assistant: AssistantViewModel, hasKey: Boolean, onFinished: () ->
                         Primary("Continue", next)
                         TextButton(onClick = next, modifier = Modifier.fillMaxWidth()) { Text("Skip for now") }
                     }
-                    Step.Done -> Page("You're set", "Say \"${WakeWordModel.PHRASE}\" or tap the mic. Settings has everything you chose here.") {
+                    Step.Done -> Page("You're set", "Say \"${WakePhrase.PHRASE}\" or tap the mic. Settings has everything you chose here.") {
                         Spacer(Modifier.height(16.dp))
                         Primary("Start", onFinished)
                     }

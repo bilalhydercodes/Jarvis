@@ -73,10 +73,12 @@ private fun Content(
     tab: Int,
     setTab: (Int) -> Unit,
 ) {
-    if (!onboarded || !state.hasKey) {
+    // No Gemini key is fine: voice navigation and local commands work without one.
+    if (!onboarded || (assistant.addingKey && !state.hasKey)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             Onboarding(assistant, state.hasKey) {
                 assistant.onboarded = true
+                assistant.addingKey = false
                 onOnboarded()
             }
         }
@@ -117,7 +119,11 @@ private fun Content(
                     favourites = remember(activity.size) { assistant.favourites() },
                 )
                 Tab.Automations -> AutomationsScreen()
-                Tab.Activity -> ActivityScreen(activity, assistant::clearActivity)
+                Tab.Activity -> ActivityScreen(
+                    activity,
+                    assistant::clearActivity,
+                    quiet = state.phase == app.shilex.android.assistant.Phase.Off && localPhase == LocalPhase.Idle && task == null,
+                )
                 Tab.Settings -> SettingsScreen(assistant)
             }
         }

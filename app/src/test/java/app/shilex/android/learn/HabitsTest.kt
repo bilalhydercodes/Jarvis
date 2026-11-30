@@ -37,6 +37,19 @@ class HabitsTest {
     }
 
     @Test
+    fun aLaterRequestInTheConversationTeachesNothing() {
+        // Seen on the test phone: the question opened a Gemini chat; "torch on" a minute later
+        // was learned as its meaning, and the question then switched the torch on.
+        val h = habits()
+        h.expect("What is the capital of France?")
+        h.stopExpecting() // the first turn ended, or the user spoke again
+        now += 20_000
+        h.learn(LocalCommand.Torch(true))
+        assertNull(h.lookup(listOf("what is the capital of france")))
+        assertEquals(0, h.learnedPhrases())
+    }
+
+    @Test
     fun learnsAPhraseGeminiUnderstood() {
         val h = habits()
         assertNull(h.lookup(listOf("andhera hai light jalao")))

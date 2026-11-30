@@ -54,22 +54,44 @@ import app.shilex.android.local.LocalCommand
 import app.shilex.android.local.LocalPhase
 import app.shilex.android.local.MediaKey
 import app.shilex.android.task.Task
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.shilex.android.assistant.VoiceService
+import app.shilex.android.wake.WakePhrase
+import app.shilex.android.wake.WakeState
 import app.shilex.android.wake.WakeWordModel
 
 /** What the assistant is doing, in words and a colour, from the session and the local turn. */
 private data class Status(val title: String, val hint: String, val badge: String, val orb: Phase, val live: Boolean)
 
-private fun status(state: UiState, local: LocalPhase, wakeOn: Boolean): Status = when {
+private fun status(state: UiState, local: LocalPhase, wake: WakeState, session: Boolean): Status = when {
     local == LocalPhase.Listening -> Status("Listening", "Say a command. Simple ones run on this phone.", "On phone", Phase.Listening, true)
     local == LocalPhase.Doing -> Status("Working", "Doing it on this phone.", "On phone", Phase.Connecting, true)
     local == LocalPhase.Speaking -> Status("Speaking", "Answered on this phone.", "On phone", Phase.Speaking, true)
     state.phase == Phase.Connecting -> Status("Thinking", "Connecting to Gemini…", "Gemini", Phase.Connecting, true)
-    state.phase == Phase.Listening -> Status("Listening", "Talk any time, in English, Hindi or Hinglish.", "Gemini", Phase.Listening, true)
+    state.phase == Phase.Listening -> Status("Listening", "Talk any time, in your language.", "Gemini", Phase.Listening, true)
     state.phase == Phase.Speaking -> Status("Speaking", "Tap the orb to cut in.", "Gemini", Phase.Speaking, true)
+    session && state.problem == null -> Status(
+        "Active",
+        "The screen stays on. Say \"${WakePhrase.PHRASE}\" for the next command, or \"Jarvis off\" to finish.",
+        "${Branding.ASSISTANT_NAME} active",
+        Phase.Off,
+        false,
+    )
     else -> Status(
         "Standby",
-        state.problem ?: if (wakeOn) "Say \"${WakeWordModel.PHRASE}\", or tap the mic." else "Tap the mic to talk.",
-        if (wakeOn) "Wake word on" else "Wake word off",
+        // The real listener state, not the setting: the user must be able to trust "on".
+        state.problem ?: when (wake) {
+            WakeState.Listening -> "Say \"${WakePhrase.PHRASE}\", or tap the mic."
+            WakeState.MicBusy -> "Another app is using the microphone, so \"${WakePhrase.PHRASE}\" can't be heard right now."
+            WakeState.Starting -> "Starting to listen for \"${WakePhrase.PHRASE}\"…"
+            WakeState.Off -> "Tap the mic to talk."
+        },
+        when (wake) {
+            WakeState.Listening -> "Listening for \"${WakePhrase.PHRASE}\""
+            WakeState.MicBusy -> "Mic busy"
+            WakeState.Starting -> "Starting"
+            WakeState.Off -> "Mic off"
+        },
         Phase.Off,
         false,
     )
@@ -105,7 +127,9 @@ fun HomeScreen(
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (granted) onStart() else askMic.launch(Manifest.permission.RECORD_AUDIO)
     }
-    val now = status(state, localPhase, wakeOn)
+    val wake by VoiceService.wakeState.collectAsStateWithLifecycle()
+    val session by app.shilex.android.control.ControlSession.active.collectAsStateWithLifecycle()
+    val now = status(state, localPhase, wake, session)
     val problem = state.problem != null && !now.live
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
@@ -113,6 +137,8 @@ fun HomeScreen(
             Text(Branding.ASSISTANT_NAME, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             Pill(now.badge, if (now.live) Accent else Muted)
         }
+
+        if (wake == WakeState.Off && !session) MicOffCard()
 
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             Orb(
@@ -153,11 +179,12 @@ fun HomeScreen(
             Recent(activity.take(2), onSeeActivity)
         }
 
-        Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             val live = now.live
+            TypeField(Modifier.weight(1f))
             FilledIconButton(
                 onClick = { if (live) onStop() else startListening() },
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier.size(64.dp),
                 colors = if (live) {
                     IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface)
                 } else {

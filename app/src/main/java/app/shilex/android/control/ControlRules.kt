@@ -20,7 +20,10 @@ object ControlRules {
     private val BLOCKED_WORDS = Regex("bank|upi|wallet|password|authenticator|vault", RegexOption.IGNORE_CASE)
 
     fun blocked(packageName: String): Boolean =
-        packageName in BLOCKED_PACKAGES || BLOCKED_WORDS.containsMatchIn(packageName)
+        // JARVIS's own app is never operated, except its practice screen while it's in front.
+        (packageName in BLOCKED_PACKAGES && !(packageName == OWN && Practice.active)) || BLOCKED_WORDS.containsMatchIn(packageName)
+
+    private const val OWN = "app.shilex.android"
 
     enum class Risk { Safe, Outgoing, Destructive, Money }
 

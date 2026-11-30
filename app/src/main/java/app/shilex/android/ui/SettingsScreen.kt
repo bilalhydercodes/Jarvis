@@ -30,6 +30,7 @@ import app.shilex.android.data.Settings as AppSettings
 import app.shilex.android.memory.MemoryStore
 import app.shilex.android.notify.NotificationWatch
 import app.shilex.android.orb.FloatingOrb
+import app.shilex.android.wake.WakePhrase
 import app.shilex.android.wake.WakeWordModel
 
 @Composable
@@ -54,8 +55,18 @@ fun SettingsScreen(assistant: AssistantViewModel) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
 
         Section("Gemini") {
-            InfoRow("API key", "Your own key, encrypted with Android Keystore on this phone. Used only for requests the phone can't handle. Gemini usage counts against your key's limits.") {
-                TextButton(onClick = assistant::forgetKey) { Text("Replace") }
+            val state by assistant.state.collectAsStateWithLifecycle()
+            if (state.hasKey) {
+                InfoRow("API key", "Your own key, encrypted with Android Keystore on this phone. Used only for requests the phone can't handle. Gemini usage counts against your key's limits.") {
+                    TextButton(onClick = {
+                        assistant.forgetKey()
+                        assistant.addingKey = true
+                    }) { Text("Replace") }
+                }
+            } else {
+                InfoRow("API key", "Not added. Hands-free, voice navigation and phone commands work without it; questions and messages need your own Gemini key.") {
+                    TextButton(onClick = { assistant.addingKey = true }) { Text("Add") }
+                }
             }
             InfoRow("Default assistant", "Long-press Home or swipe from a corner to talk.") {
                 TextButton(onClick = { open(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS) }) { Text("Open") }
@@ -63,6 +74,7 @@ fun SettingsScreen(assistant: AssistantViewModel) {
         }
 
         Section("Conversation") {
+            LanguageRow(assistant.replyLanguage) { assistant.replyLanguage = it }
             var talkOn by remember { mutableStateOf(assistant.talkOver) }
             SwitchRow(
                 "Talk over ${Branding.ASSISTANT_NAME}",
@@ -82,6 +94,8 @@ fun SettingsScreen(assistant: AssistantViewModel) {
                 assistant.waveToStop = it
             }
         }
+
+        LockScreenSection()
 
         Section("Floating orb") {
             val prefs = remember { AppSettings(context) }
@@ -124,23 +138,7 @@ fun SettingsScreen(assistant: AssistantViewModel) {
             }
         }
 
-        Section("Wake word") {
-            if (assistant.wakeWordAvailable) {
-                SwitchRow(
-                    "Say \"${WakeWordModel.PHRASE}\"",
-                    "Heard on this phone only. Test model: not for release builds.",
-                    wakeOn,
-                ) { assistant.setWakeWord(it) }
-                VoiceSetupRow(
-                    saved = assistant.voiceSaved,
-                    record = assistant::recordVoiceSample,
-                    onSave = assistant::saveVoice,
-                    onForget = assistant::forgetVoice,
-                )
-            } else {
-                InfoRow("Not in this build", "The wake word ships once ${Branding.ASSISTANT_NAME} has its own model.")
-            }
-        }
+        HandsFreeSection(assistant, wakeOn)
 
         Section("Local commands") {
             SwitchRow(
@@ -164,7 +162,10 @@ fun SettingsScreen(assistant: AssistantViewModel) {
             InfoRow("Speech heard by", engineText(engine))
         }
 
-        Section("Learning") {
+        BriefingSection()
+
+        Section("Personalization") {
+            RoutinesRows()
             var learnOn by remember { mutableStateOf(assistant.learning) }
             var learned by remember { mutableStateOf(assistant.learnedSummary()) }
             SwitchRow(
@@ -193,7 +194,8 @@ fun SettingsScreen(assistant: AssistantViewModel) {
         Section("Privacy") {
             InfoRow(
                 "What leaves the phone",
-                "The wake word and local commands stay on this phone. Gemini gets only requests the phone can't handle. " +
+                "The wake word, local commands and voice navigation stay on this phone. Gemini gets only requests the phone can't handle: " +
+                    "then your voice (or typed words), and the screen only when you ask about it, go to Google's Gemini API with your own key. " +
                     "Nothing is recorded. The diagnostic log keeps timings and states, never your words.",
             )
             InfoRow("Standby", "Between requests only the wake word runs; Gemini is disconnected.")
@@ -211,9 +213,12 @@ fun SettingsScreen(assistant: AssistantViewModel) {
             }
         }
 
+        PassSection(assistant)
+
         Section("About") {
             InfoRow(Branding.ASSISTANT_NAME, "Version ${versionName(context)}")
         }
+        SupportSection()
         Spacer(Modifier.height(8.dp))
     }
 }

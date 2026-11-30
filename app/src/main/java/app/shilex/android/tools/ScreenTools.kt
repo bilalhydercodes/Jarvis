@@ -3,6 +3,7 @@ package app.shilex.android.tools
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityNodeInfo
 import app.shilex.android.Branding
+import app.shilex.android.control.ActionGate
 import app.shilex.android.control.ControlRules
 import app.shilex.android.control.ControlService
 import app.shilex.android.control.ScreenText
@@ -101,13 +102,13 @@ object ScreenTools {
             val label = service.labelOf(target)
             val risk = ControlRules.clickRisk(label, target.viewIdResourceName.orEmpty())
             if (risk == ControlRules.Risk.Money) return payment(label)
+            var approval: ActionGate.Approval? = null
             if (risk != ControlRules.Risk.Safe) {
                 val what = "Tap \"${ScreenText.shorten(label.ifEmpty { "this button" })}\""
-                if (!service.overlay.confirm(what)) {
-                    return Results.failed("cancelled", "The user didn't allow it. Don't try again unless they ask.")
-                }
+                approval = service.overlay.approve(what, service.approvalKey(target))
+                    ?: return Results.failed("cancelled", "The user didn't allow it. Don't try again unless they ask.")
             }
-            if (!service.click(target)) return Results.failed("tap_failed", "The tap didn't go through.")
+            if (!service.click(target, approval)) return Results.failed("tap_failed", "The tap didn't go through.")
             return afterAction(service, "Tapped \"${ScreenText.shorten(label)}\".")
         }
 
@@ -198,10 +199,14 @@ object ScreenTools {
             ).maxBy { it.ordinal }
             val name = ScreenText.shorten(label.ifEmpty { seen.sees }.ifEmpty { target })
             if (risk == ControlRules.Risk.Money) return payment(name)
-            if (risk != ControlRules.Risk.Safe && !service.overlay.confirm("Tap \"$name\"")) {
-                return Results.failed("cancelled", "The user didn't allow it. Don't try again unless they ask.")
+            var approval: ActionGate.Approval? = null
+            val seenLabel = listOf(target, seen.sees).joinToString(" ")
+            if (risk != ControlRules.Risk.Safe) {
+                val gateKey = ActionGate.key(there.ifEmpty { pkg }, listOf(seenLabel, label).joinToString(" "), node?.viewIdResourceName.orEmpty())
+                approval = service.overlay.approve("Tap \"$name\"", gateKey)
+                    ?: return Results.failed("cancelled", "The user didn't allow it. Don't try again unless they ask.")
             }
-            if (!service.tapAt(seen.x, seen.y)) return Results.failed("tap_failed", "The tap didn't go through.")
+            if (!service.tapAt(seen.x, seen.y, seenLabel, approval)) return Results.failed("tap_failed", "The tap didn't go through.")
             return afterAction(service, "Tapped \"$name\" (by sight).")
         }
     }
@@ -268,7 +273,7 @@ object ScreenTools {
             val (service, problem) = control()
             service ?: return problem!!
             val action = KEYS[args.text("key")] ?: return Results.failed("bad_key", "Use back, home, recents or notifications.")
-            if (!service.performGlobalAction(action)) return Results.failed("key_failed", "The phone didn't take that key.")
+            if (service.globalAction(action).verdict != ActionGate.Verdict.Allow) return Results.failed("key_failed", "The phone didn't take that key.")
             return afterAction(service, "Pressed ${args.text("key")}.")
         }
 

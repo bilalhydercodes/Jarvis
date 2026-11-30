@@ -24,6 +24,15 @@ class ControlService : AccessibilityService() {
     // Lazy: Android can destroy the service before it ever connects.
     private val overlayLazy = lazy { ControlOverlay(this) }
     val overlay: ControlOverlay by overlayLazy
+    private val numbersLazy = lazy { NumberOverlay(this) }
+
+    /** "Show numbers" (voice navigation). */
+    val numbers: NumberOverlay by numbersLazy
+    private val indicatorLazy = lazy { ActiveIndicator(this) }
+    val indicator: ActiveIndicator by indicatorLazy
+
+    // The power button locks the phone: the control session ends and the screen stays off.
+    private val screenOff = ScreenOffReceiver()
 
     // Numbers from the last ui_read, so "tap 4" means what the model just saw.
     @Volatile private var lastNodes: Map<Int, AccessibilityNodeInfo> = emptyMap()
@@ -31,15 +40,34 @@ class ControlService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
         Diag.i("control: on")
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, screenOff, android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF), androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        // After a reboot or an update Android reconnects phone control by itself; hands-free
+        // listening comes back with it, so nobody has to open the app by touch.
+        if (app.shilex.android.data.Settings(this).handsFree) app.shilex.android.assistant.VoiceService.start(this)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && numbersLazy.isInitialized()) numbers.onScreenEvent(event)
+        // The microphone permission came back (it can't restart us by itself): resume listening.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - micCheckAt > 10_000L && app.shilex.android.data.Settings(this).handsFree) { // at most every 10 s
+            micCheckAt = now
+            app.shilex.android.assistant.VoiceService.start(this)
+        }
+    }
+    private var micCheckAt = 0L
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        ControlSession.end("phone control stopped")
+        runCatching { unregisterReceiver(screenOff) }
+        if (indicatorLazy.isInitialized()) indicator.hide()
         if (overlayLazy.isInitialized()) overlay.hideAll()
+        if (numbersLazy.isInitialized()) numbers.hide()
         Diag.i("control: off")
         super.onDestroy()
     }
@@ -48,11 +76,39 @@ class ControlService : AccessibilityService() {
         val blocked get() = ControlRules.blocked(packageName)
     }
 
-    fun foregroundPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+    fun foregroundPackage(): String = appRoot()?.packageName?.toString().orEmpty()
+
+    /**
+     * The root of the app the user is looking at: the top application window that isn't
+     * JARVIS's own. Android's "active window" can briefly be empty or another window (a
+     * keyboard, an overlay, a system bar) while YouTube changes between an ad and the video,
+     * and reading that instead made "skip ad" and the numbers see no YouTube at all.
+     */
+    fun appRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        val activePkg = active?.packageName?.toString()
+        // JARVIS's own app windows only while its practice screen is open; its overlays (the Allow
+        // card, the orb) are never application windows, so they are never read or numbered.
+        val own = { pkg: String? -> pkg == packageName && !Practice.active }
+        if (active != null && !own(activePkg) && activeIsApp()) return active
+        val top = runCatching {
+            windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+                .firstNotNullOfOrNull { w -> w.root?.takeIf { !own(it.packageName?.toString()) } }
+        }.getOrNull()
+        if (top?.packageName?.toString() != activePkg) {
+            Diag.i("control: active window is ${activePkg ?: "none"}, reading the app ${top?.packageName ?: "none"}")
+        }
+        return top ?: active
+    }
+
+    private fun activeIsApp(): Boolean = runCatching {
+        windows.firstOrNull { it.isActive }?.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+    }.getOrDefault(true)
 
     /** Reads the app in front. Blocked apps come back without their contents. */
     fun snapshot(): Snapshot? {
-        val root = rootInActiveWindow ?: return null
+        val root = appRoot() ?: return null
         val pkg = root.packageName?.toString().orEmpty()
         val label = runCatching {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
@@ -93,7 +149,7 @@ class ControlService : AccessibilityService() {
 
     /** The first visible node (screen order) that matches [test]. */
     fun findFirst(test: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val root = appRoot() ?: return null
         fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             if (!node.isVisibleToUser) return null
             if (test(node)) return node
@@ -103,9 +159,69 @@ class ControlService : AccessibilityService() {
         return visit(root)
     }
 
+    /** JARVIS's own package is never operated, except its practice screen while it's in front. */
+    fun guardPackage(): String = if (Practice.active) "" else packageName
+
     fun labelOf(node: AccessibilityNodeInfo): String = ownLabel(node).ifEmpty { childText(node) }
 
-    fun click(node: AccessibilityNodeInfo): Boolean {
+    /** Whether a tap on [node] may run ([ActionGate]); checked again inside [click]. */
+    fun decide(node: AccessibilityNodeInfo, approval: ActionGate.Approval? = null): ActionGate.Decision {
+        var target: AccessibilityNodeInfo? = node
+        while (target != null && !target.isClickable) target = target.parent
+        val acting = target ?: node
+        // The label of the control and of what was pointed at: a mislabelled Send still counts.
+        val label = gateLabel(node, acting)
+        return ActionGate.tap(
+            packageName = node.packageName?.toString().orEmpty(),
+            ownPackage = guardPackage(),
+            label = label,
+            viewId = acting.viewIdResourceName ?: node.viewIdResourceName.orEmpty(),
+            password = node.isPassword || acting.isPassword,
+            locked = locked(),
+            approval = approval,
+            now = android.os.SystemClock.elapsedRealtime(),
+            adNearby = nearAd(acting),
+        )
+    }
+
+    /** True when [node] is part of an ad ([AdNearby]). */
+    fun nearAd(node: AccessibilityNodeInfo): Boolean =
+        AdNearby.check(node, resources.displayMetrics.widthPixels.toLong() * resources.displayMetrics.heightPixels / 2)
+
+    /** The approval key [ControlOverlay.approve] must be given for [node]. */
+    fun approvalKey(node: AccessibilityNodeInfo): String {
+        var target: AccessibilityNodeInfo? = node
+        while (target != null && !target.isClickable) target = target.parent
+        val acting = target ?: node
+        val label = gateLabel(node, acting)
+        return ActionGate.key(node.packageName?.toString().orEmpty(), label, acting.viewIdResourceName ?: node.viewIdResourceName.orEmpty())
+    }
+
+    /**
+     * What a tap on [acting] means, for [ActionGate]: the control's own text or description, and
+     * its inner text when it is button-sized. A large content card (a video, a post) is judged by
+     * its own label only, so a title like "Send me your songs" doesn't make it a Send button.
+     */
+    private fun gateLabel(node: AccessibilityNodeInfo, acting: AccessibilityNodeInfo): String {
+        val screen = resources.displayMetrics.widthPixels.toLong() * resources.displayMetrics.heightPixels
+        fun label(n: AccessibilityNodeInfo): String {
+            val own = ownLabel(n)
+            if (own.isNotEmpty()) return own
+            val r = Rect().also(n::getBoundsInScreen)
+            return if (r.width().toLong() * r.height() < screen * CARD_SHARE) childText(n) else ""
+        }
+        return listOf(label(node), label(acting)).distinct().joinToString(" ").trim()
+    }
+
+    fun locked(): Boolean = getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+
+    /** Taps [node] if [ActionGate] allows it (risky ones need the finger's [approval]). */
+    fun click(node: AccessibilityNodeInfo, approval: ActionGate.Approval? = null): Boolean {
+        val decision = decide(node, approval)
+        if (decision.verdict != ActionGate.Verdict.Allow) {
+            Diag.i("control: tap refused (${decision.reason})")
+            return false
+        }
         var target: AccessibilityNodeInfo? = node
         while (target != null && !target.isClickable) target = target.parent
         if (target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return true
@@ -114,6 +230,14 @@ class ControlService : AccessibilityService() {
     }
 
     fun type(node: AccessibilityNodeInfo, text: String): Boolean {
+        val decision = ActionGate.type(
+            node.packageName?.toString().orEmpty(), guardPackage(), node.isPassword,
+            "${node.hintText ?: ""} ${node.contentDescription ?: ""} ${node.viewIdResourceName ?: ""}", locked(),
+        )
+        if (decision.verdict != ActionGate.Verdict.Allow) {
+            Diag.i("control: typing refused (${decision.reason})")
+            return false
+        }
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -126,7 +250,8 @@ class ControlService : AccessibilityService() {
 
     /** Scrolls the biggest scrollable area; "down" shows what is further down. */
     fun scroll(down: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
+        if (ActionGate.navigate(foregroundPackage(), packageName, locked()).verdict != ActionGate.Verdict.Allow) return false
+        val root = appRoot() ?: return false
         var best: AccessibilityNodeInfo? = null
         var bestArea = 0
         fun visit(node: AccessibilityNodeInfo) {
@@ -175,8 +300,36 @@ class ControlService : AccessibilityService() {
         }
     }
 
-    /** Taps a screen point (click-by-sight). Callers check [nodeAt] and the risk first. */
-    fun tapAt(x: Float, y: Float): Boolean = !overlay.confirming && tap(x, y)
+    /**
+     * Taps a screen point (click-by-sight, the grid). [ActionGate] judges whatever Android
+     * reports under the point; a point with no control there counts as unlabelled and safe
+     * only outside protected apps. [label] adds what the caller believes is there.
+     */
+    fun tapAt(x: Float, y: Float, label: String = "", approval: ActionGate.Approval? = null): Boolean {
+        if (overlay.confirming) return false
+        val node = nodeAt(x, y)
+        val pkg = node?.packageName?.toString() ?: foregroundPackage()
+        val decision = ActionGate.tap(
+            pkg, guardPackage(), listOfNotNull(label, node?.let(::labelOf)).joinToString(" "),
+            node?.viewIdResourceName.orEmpty(), node?.isPassword == true, locked(), approval,
+            android.os.SystemClock.elapsedRealtime(),
+            adNearby = node?.let(::nearAd) == true,
+        )
+        if (decision.verdict != ActionGate.Verdict.Allow) {
+            Diag.i("control: tap refused (${decision.reason})")
+            return false
+        }
+        return tap(x, y)
+    }
+
+    /** Back / Home / Recents through [ActionGate.navigate]. */
+    fun globalAction(action: Int): ActionGate.Decision {
+        val decision = ActionGate.navigate(foregroundPackage(), packageName, locked())
+        if (decision.verdict == ActionGate.Verdict.Allow && !performGlobalAction(action)) {
+            return ActionGate.Decision(ActionGate.Verdict.Refuse, ActionGate.Reason.None)
+        }
+        return decision
+    }
 
     /** The deepest visible node under a screen point, if the app exposes one there. */
     fun nodeAt(x: Float, y: Float): AccessibilityNodeInfo? {
@@ -236,7 +389,9 @@ class ControlService : AccessibilityService() {
         else -> "text"
     }
 
+
     companion object {
+        private const val CARD_SHARE = 0.12 // a control bigger than this part of the screen is content
         @Volatile var instance: ControlService? = null
             private set
     }

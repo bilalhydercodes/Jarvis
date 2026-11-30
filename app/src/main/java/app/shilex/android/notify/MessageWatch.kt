@@ -1,5 +1,6 @@
 package app.shilex.android.notify
 
+import app.shilex.android.audio.VoiceVolume
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -48,7 +49,7 @@ object MessageWatch {
 
     private fun say(context: Context, line: String) {
         tts?.let {
-            it.speak(line, TextToSpeech.QUEUE_ADD, null, "watch")
+            it.speak(line, TextToSpeech.QUEUE_ADD, VoiceVolume.ttsParams(), "watch")
             return
         }
         lateinit var voice: TextToSpeech
@@ -61,7 +62,7 @@ object MessageWatch {
             voice.setAudioAttributes(
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
             )
-            voice.speak(line, TextToSpeech.QUEUE_ADD, null, "watch")
+            voice.speak(line, TextToSpeech.QUEUE_ADD, VoiceVolume.ttsParams(), "watch")
         }
         tts = voice
     }
