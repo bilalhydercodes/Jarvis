@@ -27,12 +27,23 @@ object LiveModels {
         if (prefs == null) prefs = context.applicationContext.getSharedPreferences("live_models", Context.MODE_PRIVATE)
     }
 
-    /** The model to connect with now. */
-    fun current(): String {
+    /** The model to connect with now. In [strictFreeTier] mode, paid-only tiers are never picked. */
+    fun current(strictFreeTier: Boolean = false): String {
         val p = prefs ?: return Settings.DEFAULT_MODEL
         val now = System.currentTimeMillis()
         val ranked = p.getString(KEY_RANKED, null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
-        return (ranked + FALLBACKS).firstOrNull { p.getLong(BAD + it, 0) < now } ?: Settings.DEFAULT_MODEL
+        val candidates = (ranked + FALLBACKS).let { list ->
+            if (strictFreeTier) list.filter { FreeTierPolicy.isFreeTierLiveModel(it) } else list
+        }
+        return candidates.firstOrNull { p.getLong(BAD + it, 0) < now } ?: Settings.DEFAULT_MODEL
+    }
+
+    /** The newest free-tier text model discovered for this key, or [FreeTierPolicy.DEFAULT_TEXT_MODEL]. */
+    fun currentTextModel(): String {
+        val p = prefs ?: return FreeTierPolicy.DEFAULT_TEXT_MODEL
+        val ranked = p.getString(KEY_TEXT_RANKED, null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
+        return (ranked + FreeTierPolicy.FREE_TEXT_MODELS).firstOrNull { FreeTierPolicy.isFreeTierTextModel(it) }
+            ?: FreeTierPolicy.DEFAULT_TEXT_MODEL
     }
 
     /** The session reached "setup complete" with [model]. */
@@ -73,15 +84,28 @@ object LiveModels {
             .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
             .header("x-goog-api-key", key)
             .build()
+        val rawBody: String
         val listed = try {
             http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return Listed.Http(response.code)
-                Listed.Ok(rank(response.body?.string().orEmpty()))
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    if (FreeTierPolicy.isQuotaOrBillingError(response.code, body)) {
+                        QuotaCircuitBreaker.trip("Free-tier quota reached (HTTP ${response.code}).")
+                    }
+                    return Listed.Http(response.code)
+                }
+                rawBody = body
+                Listed.Ok(rank(body))
             }
         } catch (e: IOException) {
             return Listed.Offline
         }
-        prefs?.edit()?.putString(KEY_RANKED, listed.models.joinToString(","))?.putLong(KEY_AT, System.currentTimeMillis())?.apply()
+        val textRanked = FreeTierPolicy.rankTextModels(rawBody)
+        prefs?.edit()
+            ?.putString(KEY_RANKED, listed.models.joinToString(","))
+            ?.putString(KEY_TEXT_RANKED, textRanked.joinToString(","))
+            ?.putLong(KEY_AT, System.currentTimeMillis())
+            ?.apply()
         Diag.i("model: ${listed.models.size} live models; using ${current()}")
         return listed
     }
@@ -118,6 +142,7 @@ object LiveModels {
     private val SKIP = listOf("transcribe", "tts", "image", "thinking", "embedding", "robotics", "computer-use")
     private val FALLBACKS = listOf(Settings.DEFAULT_MODEL)
     private const val KEY_RANKED = "ranked"
+    private const val KEY_TEXT_RANKED = "text_ranked"
     private const val KEY_AT = "listed_at"
     private const val BAD = "bad:"
     private const val GOOD = "good:"

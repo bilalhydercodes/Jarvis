@@ -27,6 +27,7 @@ the **GitHub APK** and the **Google Play** build. Where they differ, it says so.
 - Notifications it reads for "what did I miss?" and "watch my messages": in memory only, at most
   12 hours, gone when the app stops.
 - A diagnostic log with timings and states, **never your words**, screen text or keys.
+- **Call Assistant (optional, off by default):** "Teach JARVIS" call instructions (`call_instructions`), structured call summaries (`call_summaries`), and emergency alerts stay in private on-device storage with no cloud backup. **Raw call audio recordings and full verbatim call transcripts are disabled (OFF) by default.** Caller speech is treated strictly as untrusted data and can never read your notes or modify instructions.
 
 ## Speech recognition after "Hey Jarvis"
 
@@ -45,6 +46,8 @@ Only during a Gemini conversation, with **your own key**:
 - **GitHub APK only:** the text of the screen when you ask it to use an app, and a screenshot for
   "tap by sight". The **Play build never sends your screen to Gemini** and Gemini never operates
   your phone there.
+
+- **Gemini free-tier & Call Assistant:** Call screening audio/transcripts go to Google Gemini **only** during an active AI-handled call using your own API key, strictly restricted to free-tier-eligible Gemini models unless you change settings. When a call starts, JARVIS announces AI participation and asks the caller for consent; if the caller declines, the AI call ends.
 
 Google handles that data under the Gemini API terms for your key (on the free tier Google may use
 it to improve its products; with billing on, it says it doesn't).
@@ -113,9 +116,11 @@ opens no apps, and doesn't tell Gemini your usage habits. The phone stays locked
 ## Permissions
 
 Each permission is asked when a feature first needs it and can be refused: microphone (talking,
-hands-free), contacts, calendar, notification access, display over other apps (floating orb),
-Accessibility (voice navigation and phone control), and phone calls (only to start a call you
-confirmed by voice on a locked phone; Settings → Lock screen). You can turn any off in Android Settings at
+hands-free, P2P calls), contacts, calendar, notification access, display over other apps (floating orb),
+Accessibility (voice navigation and phone control), phone calls (only to start a call you
+confirmed by voice on a locked phone; Settings → Lock screen), and optional call-assistant permissions
+(`READ_PHONE_STATE`, `ANSWER_PHONE_CALLS`, `ROLE_CALL_SCREENING` — asked only if you enable the
+Experimental Speakerphone Cellular PoC or pre-ring screening). You can turn any off in Android Settings at
 any time. Uninstalling JARVIS deletes everything it kept on the phone.
 
 ## Contact

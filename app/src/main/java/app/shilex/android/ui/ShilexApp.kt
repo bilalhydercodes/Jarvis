@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
@@ -36,6 +37,7 @@ import app.shilex.android.task.Task
 
 private enum class Tab(val label: String, val icon: ImageVector) {
     Home("Home", Icons.Filled.Home),
+    Calls("Calls", Icons.Filled.Call),
     Automations("Automations", Icons.Filled.Star),
     Activity("Activity", Icons.Filled.List),
     Settings("Settings", Icons.Filled.Settings),
@@ -118,6 +120,7 @@ private fun Content(
                     onSeeActivity = { setTab(Tab.Activity.ordinal) },
                     favourites = remember(activity.size) { assistant.favourites() },
                 )
+                Tab.Calls -> app.shilex.android.ui.call.CallDashboardScreen()
                 Tab.Automations -> AutomationsScreen()
                 Tab.Activity -> ActivityScreen(
                     activity,

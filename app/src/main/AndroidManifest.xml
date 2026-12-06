@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- Only for calls confirmed by voice on a locked phone (the dialer can't open there). -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Optional permissions for zero-cost Call Screening & Experimental Speakerphone Cellular PoC. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <!-- "What's on today?": reads the phone's calendar; adding or changing goes through the calendar app. -->
     <uses-permission android:name="android.permission.READ_CALENDAR" />
@@ -134,6 +137,15 @@
             android:name=".assistant.VoiceService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <!-- Zero-cost pre-ring Call Screening (Android 10+, ROLE_CALL_SCREENING; no audio access). -->
+        <service
+            android:name=".call.screening.JarvisCallScreeningService"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
         <receiver
             android:name=".reminders.Reminders$ReminderReceiver"
             android:exported="false" />

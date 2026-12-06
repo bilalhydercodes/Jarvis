@@ -141,6 +141,76 @@ class Settings(context: Context) {
     fun unwatch(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
 
+    // --- Call Assistant (Zero-Cost Architecture) ---
+
+    var callAssistantEnabled: Boolean
+        get() = prefs.getBoolean("call_assistant_enabled", false)
+        set(value) = prefs.edit().putBoolean("call_assistant_enabled", value).apply()
+
+    /** Epoch millis until which the call assistant is paused (0 = not paused). */
+    var callPausedUntilMillis: Long
+        get() = prefs.getLong("call_paused_until", 0L)
+        set(value) = prefs.edit().putLong("call_paused_until", value).apply()
+
+    var callHandlingMode: String
+        get() = prefs.getString("call_handling_mode", "UNKNOWN_ONLY") ?: "UNKNOWN_ONLY"
+        set(value) = prefs.edit().putString("call_handling_mode", value).apply()
+
+    /** Auto-answer delay in seconds for Speakerphone PoC / Direct P2P (0..30, default 8). */
+    var callAnswerDelaySeconds: Int
+        get() = prefs.getInt("call_answer_delay_sec", 8).coerceIn(0, 30)
+        set(value) = prefs.edit().putInt("call_answer_delay_sec", value.coerceIn(0, 30)).apply()
+
+    /** User's current context hint for Teach JARVIS context-aware rules ("busy", "meeting", "sleeping", "driving", "studying", "available"). */
+    var callUserContext: String
+        get() = prefs.getString("call_user_context", "busy") ?: "busy"
+        set(value) = prefs.edit().putString("call_user_context", value).apply()
+
+    /** Explicit informed consent for Experimental Speakerphone cellular PoC (OFF by default). */
+    var speakerphonePocEnabled: Boolean
+        get() = prefs.getBoolean("call_speakerphone_poc", false)
+        set(value) = prefs.edit().putBoolean("call_speakerphone_poc", value).apply()
+
+    /** AudioSource index for PoC testing: "VOICE_RECOGNITION", "MIC", "VOICE_COMMUNICATION". */
+    var pocAudioSource: String
+        get() = prefs.getString("call_poc_audio_source", "VOICE_RECOGNITION") ?: "VOICE_RECOGNITION"
+        set(value) = prefs.edit().putString("call_poc_audio_source", value).apply()
+
+    /** AudioAttributes usage for PoC testing: "VOICE_COMMUNICATION", "ASSISTANT", "MEDIA". */
+    var pocAudioUsage: String
+        get() = prefs.getString("call_poc_audio_usage", "VOICE_COMMUNICATION") ?: "VOICE_COMMUNICATION"
+        set(value) = prefs.edit().putString("call_poc_audio_usage", value).apply()
+
+    /** Strict Free-Tier-Only Gemini enforcement (default true, never switches to paid models). */
+    var strictFreeTierOnly: Boolean
+        get() = prefs.getBoolean("strict_free_tier_only", true)
+        set(value) = prefs.edit().putBoolean("strict_free_tier_only", value).apply()
+
+    /** Hard cap per handled call in seconds to protect free-tier quota (default 180s). */
+    var callMaxDurationSeconds: Int
+        get() = prefs.getInt("call_max_duration_sec", 180).coerceIn(30, 300)
+        set(value) = prefs.edit().putInt("call_max_duration_sec", value.coerceIn(30, 300)).apply()
+
+    /** Privacy default: raw audio recordings are NEVER kept (always false unless explicitly enabled). */
+    var retainCallAudio: Boolean
+        get() = prefs.getBoolean("call_retain_audio", false)
+        set(value) = prefs.edit().putBoolean("call_retain_audio", value).apply()
+
+    /** Privacy default: full verbatim call transcripts are NOT retained after summary generation. */
+    var retainFullTranscript: Boolean
+        get() = prefs.getBoolean("call_retain_transcript", false)
+        set(value) = prefs.edit().putBoolean("call_retain_transcript", value).apply()
+
+    /** Call assistant voice preset (separate or matching main voice). */
+    var callVoice: String
+        get() = prefs.getString("call_voice", voice) ?: voice
+        set(value) = prefs.edit().putString("call_voice", value).apply()
+
+    /** Call assistant language: "auto", "hinglish", "en", "hi", "kn", etc. */
+    var callLanguage: String
+        get() = Languages.normalize(prefs.getString("call_language", replyLanguage))
+        set(value) = prefs.edit().putString("call_language", Languages.normalize(value)).apply()
+
     val speechLanguages: List<String> = listOf("en-IN", "hi-IN")
 
     companion object {

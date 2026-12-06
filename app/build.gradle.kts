@@ -84,7 +84,9 @@ android {
         buildConfig = true
     }
     // SpeexDSP's echo canceller (BSD), built from src/main/cpp.
-    ndkVersion = "27.0.12077973"
+    ndkVersion = providers.gradleProperty("ANDROID_NDK_VERSION").orNull
+        ?: System.getenv("ANDROID_NDK_VERSION")
+        ?: "27.0.12077973"
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")

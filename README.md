@@ -19,6 +19,11 @@ API key**: no account, no subscription, no other AI app needed.
 - **Calendar:** "what's on today?", "add a meeting tomorrow at 4" (you tap Save).
 - **Memory and routines:** "remember I parked on level 2", "good morning" (time, weather,
   messages, calendar), or make your own routine by voice.
+- **Zero-cost AI Call Assistant (`Calls` tab, optional):**
+  - **Teach JARVIS:** natural-language call rules (global, contact, category, context-aware, expiring temporary rules, never-answer, emergency escalation) strictly isolated from caller speech.
+  - **Live Call Monitoring, Summaries & Action Items:** real-time transcript, caller category & urgency, live owner instructions (*"Ask what the salary range is"*), structured post-call summaries, and post-call actions (call back, WhatsApp/SMS draft, reminder, calendar, save contact).
+  - **Zero-Cost Transports:** Serverless **Direct P2P VoIP** (two-phone Wi-Fi/Hotspot real-time audio with verified Takeover), **Experimental Speakerphone Cellular PoC** (`TelecomManager` + `AudioRecord` + SpeexDSP AEC with hardware blocker diagnostics), Single-Phone **Test Simulator**, and an optional **Linux BlueZ/PipeWire Bluetooth HFP companion** in [companion/bluetooth-hfp/](companion/bluetooth-hfp/README.md).
+  - See [docs/ZERO_COST_CALL_ARCHITECTURE.md](docs/ZERO_COST_CALL_ARCHITECTURE.md) and [docs/TWO_PHONE_TEST_GUIDE.md](docs/TWO_PHONE_TEST_GUIDE.md) for architecture, OEM/HAL limitations, and two-phone testing.
 - **Use any app** (with Phone control on): reads the screen, taps, types and scrolls; can tap
   image-only buttons by looking at the screen.
 - **Phone basics:** alarms, timers, reminders, music, volume, flashlight, weather, web search.
