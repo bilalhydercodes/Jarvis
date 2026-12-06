@@ -71,28 +71,46 @@ class SpeakerphoneCallBridge(
     @Volatile private var playedChunks = 0
     @Volatile private var blockerNote: String? = null
 
+    data class AnswerResult(
+        val invoked: Boolean,
+        val method: String,
+        val error: String? = null,
+    )
+
     @SuppressLint("MissingPermission")
-    fun answerIncomingCellularCall(): Boolean {
+    fun invokeAnswerApi(): AnswerResult {
         answerAttempted = true
+        val inCall = JarvisInCallService.instance
+        if (inCall != null) {
+            val ok = inCall.answerCurrentCall()
+            answerSucceeded = ok
+            if (ok) return AnswerResult(true, "InCallService.Call.answer()", null)
+        }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED) {
             blockerNote = "ANSWER_PHONE_CALLS permission missing."
             answerSucceeded = false
-            return false
+            return AnswerResult(false, "TelecomManager.acceptRingingCall()", blockerNote)
         }
-        val ok = runCatching {
+        return try {
             @Suppress("DEPRECATION")
-            telecom?.acceptRingingCall()
-            true
-        }.onFailure {
-            blockerNote = "acceptRingingCall failed: ${it.javaClass.simpleName}"
-            Diag.w("poc: acceptRingingCall failed (${it.javaClass.simpleName})")
-        }.getOrDefault(false)
-        answerSucceeded = ok
-        return ok
+            val tm = telecom ?: return AnswerResult(false, "TelecomManager.acceptRingingCall()", "TelecomManager unavailable.")
+            @Suppress("DEPRECATION")
+            tm.acceptRingingCall()
+            answerSucceeded = true
+            AnswerResult(true, "TelecomManager.acceptRingingCall()", null)
+        } catch (t: Throwable) {
+            blockerNote = "acceptRingingCall failed: ${t.javaClass.simpleName}: ${t.message}"
+            Diag.w("poc: acceptRingingCall failed (${t.javaClass.simpleName})")
+            answerSucceeded = false
+            AnswerResult(false, "TelecomManager.acceptRingingCall()", blockerNote)
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun hangUpCellularCall(): Boolean {
+        JarvisInCallService.instance?.let {
+            if (it.disconnectCurrentCall()) return true
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED) {
             return false
@@ -105,7 +123,8 @@ class SpeakerphoneCallBridge(
 
     fun enableSpeakerphone(): Boolean {
         previousSpeakerOn = isSpeakerCurrentlyOn()
-        val ok = runCatching {
+        val inCallOk = JarvisInCallService.instance?.setSpeakerRoute(true) == true
+        val amOk = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val speaker = audioManager?.availableCommunicationDevices
                     ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
@@ -122,9 +141,9 @@ class SpeakerphoneCallBridge(
                 true
             }
         }.getOrDefault(false)
-        speakerActivated = ok || isSpeakerCurrentlyOn()
+        speakerActivated = inCallOk || amOk || isSpeakerCurrentlyOn()
         if (!speakerActivated) {
-            blockerNote = blockerNote ?: "AudioManager could not route to built-in speakerphone during call."
+            blockerNote = blockerNote ?: "Could not route audio to built-in speakerphone during call."
         }
         return speakerActivated
     }

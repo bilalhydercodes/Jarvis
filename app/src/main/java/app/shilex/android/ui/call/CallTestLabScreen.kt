@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import app.shilex.android.call.cellular.CallDiagnostics
 import app.shilex.android.call.cellular.HardwareTestReport
 import app.shilex.android.call.model.CallCategory
 import app.shilex.android.call.voip.DirectP2pCallTransport
@@ -50,8 +51,11 @@ fun CallTestLabScreen(
     pocAudioSource: String,
     pocAudioUsage: String,
     hardwareReport: HardwareTestReport?,
+    diagnostics: CallDiagnostics,
     onTogglePoc: (Boolean) -> Unit,
     onSetAudioProbe: (source: String, usage: String) -> Unit,
+    onPermissionsChanged: () -> Unit,
+    onRemoteCallerHeardAi: (Boolean) -> Unit,
     onStartP2pReceiver: (String) -> Unit,
     onStopP2pReceiver: () -> Unit,
     onDiscoverPeers: () -> Unit,
@@ -65,10 +69,76 @@ fun CallTestLabScreen(
     var targetPort by remember { mutableStateOf("") }
     var callerLabel by remember { mutableStateOf("Phone A Tester") }
 
-    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
-    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        onPermissionsChanged()
+    }
+    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        onPermissionsChanged()
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // 0. Real-Time Cellular Call Diagnostics
+        Section("Real-Time Call Diagnostics") {
+            val permDetail = buildString {
+                append("READ_PHONE_STATE=${yn(diagnostics.readPhoneStateGranted)}, ")
+                append("ANSWER_PHONE_CALLS=${yn(diagnostics.answerCallsGranted)}, ")
+                append("RECORD_AUDIO=${yn(diagnostics.recordAudioGranted)}, ")
+                append("ScreeningRole=${yn(diagnostics.callScreeningRoleHeld)}, ")
+                append("DialerRole=${yn(diagnostics.defaultDialerRoleHeld)}")
+            }
+            DiagRow("Phone permissions", diagnostics.readPhoneStateGranted && diagnostics.answerCallsGranted && diagnostics.recordAudioGranted, permDetail)
+            DiagRow(
+                "Call watcher registration",
+                diagnostics.watcherRegistered,
+                "${diagnostics.watcherMethod}${diagnostics.watcherError?.let { " — $it" }.orEmpty()} · InCallService=${yn(diagnostics.inCallServiceBound)}",
+            )
+            DiagRow("Incoming call detected", diagnostics.incomingCallDetected, diagnostics.incomingSource.ifBlank { "Waiting for SIM ring" })
+            DiagRow(
+                "Answer timer started",
+                diagnostics.answerTimerStarted,
+                if (diagnostics.answerTimerStarted) "${diagnostics.answerTimerSecondsLeft}s remaining" else "Idle",
+            )
+            DiagRow("Answer API invoked", diagnostics.answerApiInvoked, diagnostics.answerApiMethod.ifBlank { "Not invoked" })
+            DiagRow("Actual call connected (OFFHOOK)", diagnostics.actualCallConnected, if (diagnostics.actualCallConnected) "Verified OFFHOOK/ACTIVE" else "Not connected")
+            DiagRow("Speakerphone activated", diagnostics.speakerphoneActivated, if (diagnostics.speakerphoneActivated) "Loudspeaker active" else "Off")
+            DiagRow(
+                "Microphone audio available",
+                diagnostics.microphoneAudioAvailable,
+                if (diagnostics.microphoneAudioAvailable) "${diagnostics.micNonZeroPercent}% non-zero PCM" else "No non-zero audio",
+            )
+            DiagRow("Gemini connected", diagnostics.geminiConnected, if (diagnostics.geminiConnected) "Gemini Live ready" else "Not connected")
+            DiagRow(
+                "AI audio generated",
+                diagnostics.aiAudioGenerated,
+                if (diagnostics.aiAudioGenerated) "${diagnostics.aiAudioChunksPlayed} chunk(s) played" else "None",
+            )
+            DiagRow(
+                "Remote caller heard AI",
+                diagnostics.remoteCallerHeardAi == true,
+                when (diagnostics.remoteCallerHeardAi) {
+                    true -> "Confirmed YES by tester"
+                    false -> "Reported NO by tester"
+                    null -> "Pending two-phone verification"
+                },
+            )
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { onRemoteCallerHeardAi(true) }) { Text("Caller heard AI: Yes") }
+                OutlinedButton(onClick = { onRemoteCallerHeardAi(false) }) { Text("Caller heard AI: No") }
+            }
+            diagnostics.exactFailureReason?.let { reason ->
+                Text(
+                    "Exact failure / skip reason: $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+            }
+            OutlinedButton(
+                onClick = onPermissionsChanged,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            ) { Text("Re-sync Watcher & Refresh Diagnostics") }
+        }
+
         // 1. Direct P2P VoIP (Zero-Cost Two-Phone Real Audio Alternative)
         Section("1. Direct P2P Call (Zero-Cost Two-Phone Audio)") {
             Text(
@@ -183,6 +253,14 @@ fun CallTestLabScreen(
                             }
                         },
                     ) { Text("Set Screening Role") }
+                    OutlinedButton(
+                        onClick = {
+                            val rm = context.getSystemService(RoleManager::class.java)
+                            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER))
+                            }
+                        },
+                    ) { Text("Test Default Dialer (InCallService)") }
                 }
             }
 
@@ -319,3 +397,14 @@ fun CallTestLabScreen(
         }
     }
 }
+
+@Composable
+private fun DiagRow(title: String, ok: Boolean, detail: String) {
+    InfoRow(
+        title,
+        detail,
+        trailing = { Pill(if (ok) "YES" else "NO", if (ok) Accent else Warning, dot = false) },
+    )
+}
+
+private fun yn(v: Boolean): String = if (v) "OK" else "NO"

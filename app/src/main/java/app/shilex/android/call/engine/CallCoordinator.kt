@@ -19,7 +19,9 @@ import app.shilex.android.Diag
 import app.shilex.android.MainActivity
 import app.shilex.android.R
 import app.shilex.android.audio.Speaker
+import app.shilex.android.call.cellular.CallDiagnostics
 import app.shilex.android.call.cellular.HardwareTestReport
+import app.shilex.android.call.cellular.JarvisInCallService
 import app.shilex.android.call.cellular.SpeakerphoneCallBridge
 import app.shilex.android.call.model.CallCategory
 import app.shilex.android.call.model.CallHandlingMode
@@ -97,6 +99,14 @@ class CallCoordinator private constructor(private val app: Application) {
     private val _healthReport = MutableStateFlow<HealthCheckReport?>(null)
     val healthReport: StateFlow<HealthCheckReport?> = _healthReport.asStateFlow()
 
+    private val _diagnostics = MutableStateFlow(CallDiagnostics())
+    val diagnostics: StateFlow<CallDiagnostics> = _diagnostics.asStateFlow()
+
+    @Volatile private var awaitingOffHookCallId: String? = null
+    @Volatile private var pendingAnswerPolicy: ResolvedCallPolicy? = null
+    @Volatile private var pendingAnswerMeta: Triple<String, String, Pair<Boolean, CallCategory>>? = null
+    private var offHookTimeoutJob: Job? = null
+
     val p2p = DirectP2pCallTransport(
         context = app,
         scope = scope,
@@ -151,6 +161,11 @@ class CallCoordinator private constructor(private val app: Application) {
 
             override fun onAiAudio(pcm: ByteArray, sampleRate: Int) {
                 val snap = _liveCall.value ?: return
+                _diagnostics.value = _diagnostics.value.copy(
+                    aiAudioGenerated = true,
+                    aiAudioChunksPlayed = _diagnostics.value.aiAudioChunksPlayed + 1,
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
                 when (snap.transport) {
                     CallTransport.DIRECT_P2P -> {
                         val pcm16 = if (sampleRate == 16_000) pcm else resamplePcm16(pcm, sampleRate, 16_000)
@@ -176,6 +191,11 @@ class CallCoordinator private constructor(private val app: Application) {
 
             override fun onAiStatusChanged(status: String, connection: String, quotaExhausted: Boolean) {
                 val snap = _liveCall.value ?: return
+                _diagnostics.value = _diagnostics.value.copy(
+                    geminiConnected = "Gemini Live" in connection,
+                    exactFailureReason = if (quotaExhausted) status else _diagnostics.value.exactFailureReason,
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
                 _liveCall.value = snap.copy(
                     aiStatus = status,
                     connectionStatus = connection,
@@ -189,13 +209,52 @@ class CallCoordinator private constructor(private val app: Application) {
         },
     )
 
-    fun syncCellularWatcher() {
+    fun refreshPermissionDiagnostics() {
+        val readPhone = ContextCompat.checkSelfPermission(app, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        val answerCalls = ContextCompat.checkSelfPermission(app, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        val recordAudio = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val rm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) app.getSystemService(RoleManager::class.java) else null
+        val screeningHeld = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && rm?.isRoleHeld(RoleManager.ROLE_CALL_SCREENING) == true
+        val dialerHeld = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && rm?.isRoleHeld(RoleManager.ROLE_DIALER) == true
+        _diagnostics.value = _diagnostics.value.copy(
+            readPhoneStateGranted = readPhone,
+            answerCallsGranted = answerCalls,
+            recordAudioGranted = recordAudio,
+            callScreeningRoleHeld = screeningHeld,
+            defaultDialerRoleHeld = dialerHeld,
+            inCallServiceBound = JarvisInCallService.instance != null,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    fun onInCallServiceBound(bound: Boolean) {
+        _diagnostics.value = _diagnostics.value.copy(
+            inCallServiceBound = bound,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    fun syncCellularWatcher(): IncomingCallWatcher.StartResult {
+        refreshPermissionDiagnostics()
         val paused = settings.callPausedUntilMillis > System.currentTimeMillis()
-        if (settings.callAssistantEnabled && !paused && settings.speakerphonePocEnabled) {
+        val result = if (settings.callAssistantEnabled && !paused && settings.speakerphonePocEnabled) {
             watcher.start()
         } else {
             watcher.stop()
+            val reason = when {
+                !settings.callAssistantEnabled -> "Call Assistant is OFF."
+                paused -> "Call Assistant is paused."
+                else -> "Cellular Speakerphone PoC is OFF."
+            }
+            IncomingCallWatcher.StartResult(false, "Stopped", reason)
         }
+        _diagnostics.value = _diagnostics.value.copy(
+            watcherRegistered = result.registered,
+            watcherMethod = result.method,
+            watcherError = result.error,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+        return result
     }
 
     /** Called by [JarvisCallScreeningService] right before cellular ringing starts. */
@@ -204,10 +263,31 @@ class CallCoordinator private constructor(private val app: Application) {
         Diag.i("call: cellular pre-ring hint saved (${initialCategory.label})")
     }
 
-    /** Called by [IncomingCallWatcher] when cellular SIM enters RINGING. */
-    fun onCellularRinging(numberFromListener: String) {
+    /** Called by [IncomingCallWatcher], [PhoneStateReceiver], or [JarvisInCallService] when SIM rings. */
+    fun onCellularRinging(numberFromListener: String, source: String = "Telephony") {
+        refreshPermissionDiagnostics()
         val paused = settings.callPausedUntilMillis > System.currentTimeMillis()
-        if (!settings.callAssistantEnabled || paused || !settings.speakerphonePocEnabled) return
+        if (!settings.callAssistantEnabled || paused || !settings.speakerphonePocEnabled) {
+            val skipWhy = when {
+                !settings.callAssistantEnabled -> "Ignored incoming call ($source): Call Assistant is OFF."
+                paused -> "Ignored incoming call ($source): Call Assistant is paused."
+                else -> "Ignored incoming call ($source): Experimental Speakerphone PoC is OFF."
+            }
+            _diagnostics.value = _diagnostics.value.copy(
+                incomingCallDetected = true,
+                incomingSource = source,
+                exactFailureReason = skipWhy,
+                updatedAtMillis = System.currentTimeMillis(),
+            )
+            return
+        }
+
+        // Deduplicate if multiple observers (TelephonyCallback + PhoneStateReceiver + InCallService) fire for the same ring.
+        if (_liveCall.value?.transport == CallTransport.SPEAKERPHONE_POC &&
+            _liveCall.value?.state in setOf(CallSessionState.DELAY_WAITING, CallSessionState.ANSWERING, CallSessionState.ACTIVE_AI)
+        ) {
+            return
+        }
 
         val hint = pendingCellularHint
         pendingCellularHint = null
@@ -224,8 +304,22 @@ class CallCoordinator private constructor(private val app: Application) {
             initialClass.category,
             settings.callUserContext,
         )
-        if (policy.shouldNeverAnswer) return
+        if (policy.shouldNeverAnswer) {
+            _diagnostics.value = _diagnostics.value.copy(
+                incomingCallDetected = true,
+                incomingSource = source,
+                exactFailureReason = "Skipped: Matched 'Never answer' Teach JARVIS rule.",
+                updatedAtMillis = System.currentTimeMillis(),
+            )
+            return
+        }
         if (!JarvisCallScreeningService.shouldHandleCall(mode, isSaved, policy.matchedInstructions.isNotEmpty(), policy.forceHandleAll)) {
+            _diagnostics.value = _diagnostics.value.copy(
+                incomingCallDetected = true,
+                incomingSource = source,
+                exactFailureReason = "Skipped: Handling mode '${mode.label}' did not match caller (saved=$isSaved).",
+                updatedAtMillis = System.currentTimeMillis(),
+            )
             return
         }
 
@@ -236,6 +330,13 @@ class CallCoordinator private constructor(private val app: Application) {
 
         val delaySec = settings.callAnswerDelaySeconds
         stateMachine.advance(CallSessionState.DELAY_WAITING)
+        _diagnostics.value = _diagnostics.value.resetCallSteps().copy(
+            incomingCallDetected = true,
+            incomingSource = source,
+            answerTimerStarted = true,
+            answerTimerSecondsLeft = delaySec,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
         _liveCall.value = LiveCallSnapshot(
             callId = callId,
             callerName = name,
@@ -247,41 +348,71 @@ class CallCoordinator private constructor(private val app: Application) {
             urgency = initialClass.urgency,
             currentIntention = "Incoming cellular call — answering in ${delaySec}s",
             aiStatus = "Waiting ${delaySec}s",
-            connectionStatus = "Cellular SIM",
+            connectionStatus = "Cellular SIM ($source)",
             detectedLanguage = settings.callLanguage,
             consentObtained = false,
             monitorMuted = false,
             startedAtMillis = System.currentTimeMillis(),
-            transcript = listOf(CallTurn(CallSpeaker.SYSTEM, "Cellular ring detected. Auto-answer PoC in ${delaySec}s.")),
+            transcript = listOf(CallTurn(CallSpeaker.SYSTEM, "Cellular ring detected via $source. Auto-answer in ${delaySec}s.")),
             capturedDetails = emptyMap(),
         )
 
         answerDelayJob?.cancel()
         answerDelayJob = scope.launch {
-            if (delaySec > 0) delay(delaySec * 1000L)
+            for (rem in delaySec downTo 1) {
+                _diagnostics.value = _diagnostics.value.copy(
+                    answerTimerSecondsLeft = rem,
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
+                delay(1_000L)
+                if (stateMachine.activeCallId != callId) return@launch
+            }
+            _diagnostics.value = _diagnostics.value.copy(answerTimerSecondsLeft = 0)
             if (stateMachine.activeCallId != callId) return@launch
-            beginSpeakerphoneAnswer(callId, name, number, isSaved, initialClass.category, policy)
+            invokeCellularAnswer(callId, name, number, isSaved, initialClass.category, policy)
         }
     }
 
-    fun onCellularOffHook() {
-        // User answered manually before the auto-answer delay elapsed.
+    fun onCellularOffHook(source: String = "Telephony") {
         val snap = _liveCall.value ?: return
-        if (snap.transport == CallTransport.SPEAKERPHONE_POC && snap.state == CallSessionState.DELAY_WAITING) {
+        if (snap.transport != CallTransport.SPEAKERPHONE_POC) return
+
+        // Case 1: Owner answered manually before timer finished.
+        if (snap.state == CallSessionState.DELAY_WAITING && awaitingOffHookCallId != snap.callId) {
             answerDelayJob?.cancel()
+            _diagnostics.value = _diagnostics.value.copy(
+                exactFailureReason = "Owner answered manually before timer elapsed ($source).",
+                updatedAtMillis = System.currentTimeMillis(),
+            )
             endActiveCall("Owner answered manually")
+            return
+        }
+
+        // Case 2: Verified RINGING -> OFFHOOK transition after our answer API call!
+        if (awaitingOffHookCallId == snap.callId) {
+            awaitingOffHookCallId = null
+            offHookTimeoutJob?.cancel()
+            offHookTimeoutJob = null
+            _diagnostics.value = _diagnostics.value.copy(
+                actualCallConnected = true,
+                exactFailureReason = null,
+                updatedAtMillis = System.currentTimeMillis(),
+            )
+            startCellularAudioPipelineAfterConnect(snap.callId)
         }
     }
 
-    fun onCellularIdle() {
+    fun onCellularIdle(source: String = "Telephony") {
         val snap = _liveCall.value ?: return
         if (snap.transport == CallTransport.SPEAKERPHONE_POC) {
             answerDelayJob?.cancel()
-            endActiveCall("Cellular call ended")
+            offHookTimeoutJob?.cancel()
+            awaitingOffHookCallId = null
+            endActiveCall("Cellular call ended ($source)")
         }
     }
 
-    private fun beginSpeakerphoneAnswer(
+    private fun invokeCellularAnswer(
         callId: String,
         name: String,
         number: String,
@@ -295,38 +426,111 @@ class CallCoordinator private constructor(private val app: Application) {
             audioSourceName = settings.pocAudioSource,
             audioUsageName = settings.pocAudioUsage,
             onCallerPcm = { pcm -> conversation.sendCallerAudio16k(pcm) },
-            onDiagnostic = { report -> _lastHardwareReport.value = report },
+            onDiagnostic = { report ->
+                _lastHardwareReport.value = report
+                _diagnostics.value = _diagnostics.value.copy(
+                    micNonZeroPercent = (report.nonZeroCaptureRatio * 100).toInt(),
+                    microphoneAudioAvailable = report.nonZeroFrames > 0,
+                    exactFailureReason = report.hardwareBlockerDetected ?: _diagnostics.value.exactFailureReason,
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
+            },
         )
         speakerBridge = bridge
-        val answered = bridge.answerIncomingCellularCall()
-        if (!answered) {
+        pendingAnswerPolicy = policy
+        pendingAnswerMeta = Triple(name, number, isSaved to category)
+        awaitingOffHookCallId = callId
+
+        val ans = bridge.invokeAnswerApi()
+        _diagnostics.value = _diagnostics.value.copy(
+            answerApiInvoked = ans.invoked,
+            answerApiMethod = ans.method,
+            exactFailureReason = ans.error,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+        if (!ans.invoked) {
+            awaitingOffHookCallId = null
             _lastHardwareReport.value = bridge.currentReport()
-            endActiveCall("Could not auto-answer cellular call (check ANSWER_PHONE_CALLS permission)")
+            endActiveCall(ans.error ?: "Answer API failed")
             return
         }
-        bridge.enableSpeakerphone()
+
+        // Wait up to 4 seconds for genuine RINGING -> OFFHOOK confirmation before starting audio/AI.
+        offHookTimeoutJob?.cancel()
+        offHookTimeoutJob = scope.launch {
+            delay(4_000L)
+            if (awaitingOffHookCallId == callId) {
+                awaitingOffHookCallId = null
+                val reason = "${ans.method} returned without exception, but call never transitioned to OFFHOOK within 4s. " +
+                    "Grant Default Phone (ROLE_DIALER) in Diagnostics to test InCallService.Call.answer()."
+                _diagnostics.value = _diagnostics.value.copy(
+                    actualCallConnected = false,
+                    exactFailureReason = reason,
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
+                endActiveCall(reason)
+            }
+        }
+    }
+
+    private fun startCellularAudioPipelineAfterConnect(callId: String) {
+        val bridge = speakerBridge ?: return
+        val policy = pendingAnswerPolicy ?: return
+        val meta = pendingAnswerMeta ?: return
+        pendingAnswerPolicy = null
+        pendingAnswerMeta = null
+        if (stateMachine.activeCallId != callId) return
+
+        val speakerOk = bridge.enableSpeakerphone()
         val micStarted = bridge.startAudioLoop()
         _lastHardwareReport.value = bridge.currentReport()
+        _diagnostics.value = _diagnostics.value.copy(
+            speakerphoneActivated = speakerOk,
+            microphoneAudioAvailable = micStarted,
+            exactFailureReason = if (!micStarted) bridge.currentReport().hardwareBlockerDetected else null,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+
+        if (!micStarted) {
+            _liveCall.value = _liveCall.value?.copy(
+                state = CallSessionState.USER_TAKEOVER,
+                aiStatus = "Mic blocked by Android HAL — manual call active",
+                currentIntention = "Call connected; microphone unavailable to third-party app",
+                transcript = (_liveCall.value?.transcript.orEmpty()) + CallTurn(
+                    CallSpeaker.SYSTEM,
+                    "Call connected (OFFHOOK), but AudioRecord failed/blocked during MODE_IN_CALL. Handing call to owner.",
+                ),
+            )
+            return
+        }
 
         stateMachine.advance(CallSessionState.CONSENT_DISCLOSURE)
+        stateMachine.advance(CallSessionState.ACTIVE_AI)
         _liveCall.value = _liveCall.value?.copy(
             state = CallSessionState.ACTIVE_AI,
-            currentIntention = if (micStarted) "Speakerphone PoC active" else "Mic blocked by HAL during MODE_IN_CALL",
+            currentIntention = "Call connected — starting AI disclosure",
             transcript = (_liveCall.value?.transcript.orEmpty()) + CallTurn(
                 CallSpeaker.SYSTEM,
-                if (micStarted) "Speakerphone ON; SpeexDSP AEC active." else "AudioRecord blocked/unavailable in MODE_IN_CALL.",
+                "Call OFFHOOK verified. Speakerphone=${if (speakerOk) "ON" else "OFF"}; SpeexDSP AEC active.",
             ),
         )
-        stateMachine.advance(CallSessionState.ACTIVE_AI)
         conversation.start(
             key = vault.read(KeyVault.GEMINI_KEY),
-            callerName = name,
-            callerNumber = number,
-            isSavedContact = isSaved,
-            initialCategory = category,
+            callerName = meta.first,
+            callerNumber = meta.second,
+            isSavedContact = meta.third.first,
+            initialCategory = meta.third.second,
             policy = policy,
             textOnlySimulation = false,
         )
+    }
+
+    fun setRemoteCallerHeardAi(heard: Boolean) {
+        _diagnostics.value = _diagnostics.value.copy(
+            remoteCallerHeardAi = heard,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+        updateTwoPhoneManualResult(heard, _lastHardwareReport.value?.phoneBHearCallerVoice)
     }
 
     private fun startP2pIncoming(callerName: String, peerIp: String) {
@@ -506,6 +710,11 @@ class CallCoordinator private constructor(private val app: Application) {
         val snap = _liveCall.value ?: return
         answerDelayJob?.cancel()
         answerDelayJob = null
+        offHookTimeoutJob?.cancel()
+        offHookTimeoutJob = null
+        awaitingOffHookCallId = null
+        pendingAnswerPolicy = null
+        pendingAnswerMeta = null
         val takenOver = snap.state == CallSessionState.USER_TAKEOVER
         stateMachine.advance(CallSessionState.ENDING)
         conversation.stop()

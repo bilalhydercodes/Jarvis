@@ -58,12 +58,13 @@ fun CallDashboardScreen(vm: CallViewModel = viewModel()) {
     val alerts by vm.alerts.collectAsStateWithLifecycle()
     val hwReport by vm.lastHardwareReport.collectAsStateWithLifecycle()
     val health by vm.healthReport.collectAsStateWithLifecycle()
+    val diagnostics by vm.diagnostics.collectAsStateWithLifecycle()
     val p2pStatus by vm.p2pStatus.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     LifecycleResumeEffect(Unit) {
         vm.refreshInstructions()
-        vm.runHealthCheck()
+        vm.syncCellularWatcherNow()
         onPauseOrDispose { }
     }
 
@@ -317,8 +318,11 @@ fun CallDashboardScreen(vm: CallViewModel = viewModel()) {
                 pocAudioSource = vm.pocAudioSource,
                 pocAudioUsage = vm.pocAudioUsage,
                 hardwareReport = hwReport,
+                diagnostics = diagnostics,
                 onTogglePoc = vm::setSpeakerphonePoc,
                 onSetAudioProbe = vm::setAudioProbe,
+                onPermissionsChanged = vm::syncCellularWatcherNow,
+                onRemoteCallerHeardAi = vm::setRemoteCallerHeardAi,
                 onStartP2pReceiver = vm::startP2pReceiver,
                 onStopP2pReceiver = vm::stopP2pReceiver,
                 onDiscoverPeers = vm::startP2pDiscovery,

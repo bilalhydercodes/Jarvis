@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
         VoiceSession.get(this).screenVisible = true
         FloatingOrb.appVisible = true
         FloatingOrb.sync(this)
+        runCatching { app.shilex.android.call.engine.CallCoordinator.get(application).syncCellularWatcher() }
         // After a reboot or a kill, the wake-word listener comes back when the app is opened.
         if (VoiceService.wakeWordWanted(this)) VoiceService.start(this)
     }

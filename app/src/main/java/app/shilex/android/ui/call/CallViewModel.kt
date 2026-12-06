@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import app.shilex.android.assistant.Languages
+import app.shilex.android.call.cellular.CallDiagnostics
 import app.shilex.android.call.cellular.HardwareTestReport
 import app.shilex.android.call.engine.CallCoordinator
 import app.shilex.android.call.model.CallCategory
@@ -37,6 +38,7 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     val alerts: StateFlow<List<EmergencyCallAlert>> = coordinator.alerts
     val lastHardwareReport: StateFlow<HardwareTestReport?> = coordinator.lastHardwareReport
     val healthReport: StateFlow<CallCoordinator.HealthCheckReport?> = coordinator.healthReport
+    val diagnostics: StateFlow<CallDiagnostics> = coordinator.diagnostics
     val p2pStatus: StateFlow<DirectP2pCallTransport.Status> = coordinator.p2p.status
 
     var assistantEnabled by mutableStateOf(settings.callAssistantEnabled)
@@ -209,6 +211,11 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     fun placeP2pCall(host: String, port: Int, callerName: String) = coordinator.p2p.placeCall(host, port, callerName)
     fun hangUpP2pCaller() = coordinator.p2p.hangUp()
     fun recordTwoPhoneCheck(a: Boolean?, b: Boolean?) = coordinator.updateTwoPhoneManualResult(a, b)
+    fun setRemoteCallerHeardAi(heard: Boolean) = coordinator.setRemoteCallerHeardAi(heard)
+    fun syncCellularWatcherNow() {
+        coordinator.syncCellularWatcher()
+        coordinator.runHealthCheck()
+    }
     fun runHealthCheck() = coordinator.runHealthCheck()
     fun deleteSummary(id: String) = coordinator.deleteSummary(id)
     fun clearAllCallData() = coordinator.clearAllCallHistory()
